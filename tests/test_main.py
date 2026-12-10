@@ -1806,14 +1806,31 @@ class TestIndexUrlsSetting(TestCase):
         self.assertIn(
             'from --extra-index-url', self.error(None, [self.PRIVATE, bad])
         )
-        self.assertIn(
-            'from PROVISO_INDEX_URL',
-            self.error(environ={'PROVISO_INDEX_URL': bad}),
+        # A value from an environment variable is never shown
+        output = self.error(environ={'PROVISO_INDEX_URL': bad})
+        self.assertIn('Invalid package index URL PROVISO_INDEX_URL: ', output)
+        self.assertNotIn('example.com', output)
+        output = self.error(
+            environ={'PROVISO_EXTRA_INDEX_URL': f'{PYPI} {bad}'}
         )
         self.assertIn(
-            'from PROVISO_EXTRA_INDEX_URL',
-            self.error(environ={'PROVISO_EXTRA_INDEX_URL': f'{PYPI} {bad}'}),
+            'Invalid package index URL entry 2 of PROVISO_EXTRA_INDEX_URL: ',
+            output,
         )
+        self.assertNotIn('example.com', output)
+
+    def test_split_environment_value_never_shown(self):
+        """Every piece of a URL split on its whitespace has a scheme."""
+        output = self.error(
+            environ={
+                'PROVISO_EXTRA_INDEX_URL': (
+                    'https://u:aaa https://bbb@private.example.com/simple/'
+                )
+            }
+        )
+        self.assertIn('entry 1 of PROVISO_EXTRA_INDEX_URL', output)
+        self.assertNotIn('aaa', output)
+        self.assertNotIn('bbb', output)
 
     def test_invalid_url_redacted(self):
         """The error shows only the scheme and what follows the last @."""

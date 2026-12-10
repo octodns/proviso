@@ -228,16 +228,20 @@ def index_urls_setting(index_url, extra_index_urls):
             log.error(message)
             exit(1)
 
-    for url, source, _ in entries:
+    for url, source, position in entries:
         if any(c.isspace() for c in url):
             problem = 'it must not contain whitespace, percent-encode it as %20'
         else:
             problem = _index_url_problem(url)
         if problem:
-            log.error(
-                f'Invalid package index URL {_shown_url(url)} from {source}: '
-                f'{problem}'
-            )
+            if source.startswith('--'):
+                # Already on the command line, so shown, redacted
+                where = f'{_shown_url(url)} from {source}'
+            else:
+                # Never shown, a split PROVISO_EXTRA_INDEX_URL can leave any
+                # piece of a URL, credentials included, looking like one
+                where = f'entry {position} of {source}' if position else source
+            log.error(f'Invalid package index URL {where}: {problem}')
             exit(1)
 
     index_urls = list(dict.fromkeys(url for url, _, _ in entries))
