@@ -5,15 +5,21 @@
 import re
 from dataclasses import dataclass, fields
 from functools import cache
+from logging import getLogger
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 from unearth import PackageFinder
-from unearth.collector import collect_links_from_location
+from unearth.collector import (
+    SUPPORTED_CONTENT_TYPES,
+    collect_links_from_location,
+)
 from unearth.evaluator import Evaluator, LinkMismatchError
 from unearth.link import Link
 from unearth.utils import fix_legacy_specifier
+
+log = getLogger(__name__)
 
 # Matches the contents of a single or double quoted string
 _QUOTED = re.compile(r'"([^"]*)"|\'([^\']*)\'')
@@ -234,6 +240,45 @@ class SeriesEvaluator(Evaluator):
             )
 
 
+class _PageNotFound(Exception):
+    """An index answered 404 for a package's page."""
+
+
+class _PageFetcher:
+    """Fetcher that wraps a session to tell why an index page has no files.
+
+    unearth logs a warning and gives no files both for a page it fails to
+    fetch and for a missing one.  This raises _PageNotFound for a 404, so a
+    missing page isn't reported as a failure, and records the last response
+    to tell an empty page from one that couldn't be used.  It relies on
+    unearth fetching the page with the session's get and only catching its
+    own LinkCollectError; TestFirstIndex fails if either changes.
+    """
+
+    def __init__(self, session):
+        self._session = session
+        self.response = None
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
+    def get(self, *args, **kwargs):
+        response = self._session.get(*args, **kwargs)
+        if response.status_code == 404:
+            raise _PageNotFound()
+        self.response = response
+        return response
+
+    @property
+    def listed(self):
+        """Return whether an index page was fetched and could be parsed."""
+        response = self.response
+        if response is None or not 200 <= response.status_code < 300:
+            return False
+        content_type = response.headers.get('Content-Type', '').lower()
+        return content_type.startswith(SUPPORTED_CONTENT_TYPES)
+
+
 class IndexCache:
     """The links on index pages and when each release was first uploaded.
 
@@ -243,7 +288,8 @@ class IndexCache:
     """
 
     def __init__(self):
-        # Normalized page URL -> the links collected from it
+        # Normalized page URL -> the links collected from it, or None when
+        # the index doesn't have the package
         self._pages = {}
         # (canonical name, Version) -> earliest upload time of its files
         self._first_uploads = {}
@@ -252,20 +298,35 @@ class IndexCache:
         self._undated_indexes = {}
 
     def links(self, session, page_link, package_name, headers=None):
-        """Return the links on a package's index page, fetched once."""
+        """Return the links on a package's index page, fetched once.
+
+        Returns None when the index doesn't have the package: the page is
+        missing (404) or lists no files.  For a page it fails to fetch
+        unearth logs a warning, and at most the page's own link is
+        returned.
+        """
         key = page_link.normalized
-        links = self._pages.get(key)
-        if links is None:
+        if key in self._pages:
+            return self._pages[key]
+        fetcher = _PageFetcher(session)
+        try:
             links = list(
-                collect_links_from_location(session, page_link, headers=headers)
+                collect_links_from_location(fetcher, page_link, headers=headers)
             )
+        except _PageNotFound:
+            log.debug('no page for %s on %s', package_name, page_link.redacted)
+            self._pages[key] = None
+            return None
+        if any(link is not page_link for link in links):
             self._record_first_uploads(links, package_name)
-            # Only a page that gives files is kept.  For a page it fails to
-            # fetch unearth logs a warning and gives at most the page's own
-            # link, so the next target Python tries, and warns, again as it
-            # would without the cache.
-            if any(link is not page_link for link in links):
-                self._pages[key] = links
+            self._pages[key] = links
+            return links
+        if fetcher.listed:
+            # An empty page is an answer too, so it's kept
+            self._pages[key] = None
+            return None
+        # A page that couldn't be fetched isn't kept, so the next target
+        # Python tries, and warns, again as it would without the cache
         return links
 
     def _record_first_uploads(self, links, package_name):
@@ -342,17 +403,26 @@ class SeriesPackageFinder(PackageFinder):
     # find_all uses two private PackageFinder methods, checked against unearth
     # 0.19.0: _build_index_page_link(index_url, package_name), for the URL of
     # a package's index page, and _sort_key(package), to order the files as
-    # unearth does.  It stands in for find_matches(package_name,
-    # allow_yanked=True, allow_prereleases=True), whose private
-    # _find_packages does the same with pages it fetches itself.
-    # TestUnearthPrivateSurface in tests/test_series.py fails if either
-    # method changes or find_all stops returning what find_matches does.
-    # Then call that find_matches instead, which fetches and parses each page
-    # once per target Python again, and keep recording first uploads by
-    # passing IndexCache.links a page link built as unearth builds it: the
-    # index URL joined with the canonical name and a trailing slash.
+    # unearth does.  For each index it stands in for find_matches(
+    # package_name, allow_yanked=True, allow_prereleases=True) with that
+    # index alone, whose private _find_packages does the same with pages it
+    # fetches itself.  TestUnearthPrivateSurface in tests/test_series.py
+    # fails if either method changes or find_all stops returning what
+    # find_matches does.  Then call that find_matches instead, with a finder
+    # for each index, which fetches and parses each page once per target
+    # Python again, and keep finding the first index with files and
+    # recording first uploads by passing IndexCache.links a page link built
+    # as unearth builds it: the index URL joined with the canonical name and
+    # a trailing slash.
     def find_all(self, package_name):
         """Return every file of a package the target Python can use.
+
+        The files come from the first index, in the order of the sources,
+        that lists any files for the package, whether or not the target
+        Python can use them.  An index without a page for the package, or
+        with an empty one, is skipped, and the indexes after the one with
+        files aren't consulted, so a package on a private index can't be
+        replaced by one of the same name on a public index.
 
         Yanked files and pre-releases are included.  The best file comes
         first, as from unearth's find_matches.
@@ -361,16 +431,16 @@ class SeriesPackageFinder(PackageFinder):
         # which would sort each index on its own
         assert not self.respect_source_order
         evaluator = self.build_evaluator(package_name, allow_yanked=True)
-        packages = []
         for source in self.sources:
             assert source['type'] == 'index'
             page_link = self._build_index_page_link(source['url'], package_name)
             links = self._index_cache.links(
                 self.session, page_link, package_name, self.headers
             )
-            packages.extend(filter(None, map(evaluator.evaluate_link, links)))
-        # Stable, so files that sort equal keep the order of the indexes
-        return sorted(packages, key=self._sort_key, reverse=True)
+            if links is not None:
+                packages = filter(None, map(evaluator.evaluate_link, links))
+                return sorted(packages, key=self._sort_key, reverse=True)
+        return []
 
     def first_upload(self, name, version):
         """Return when a release was first uploaded, see IndexCache."""

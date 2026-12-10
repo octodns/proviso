@@ -24,6 +24,7 @@ from proviso.main import (
     cache_db_setting,
     find_requirements,
     format_and_print_metadata,
+    index_urls_setting,
     non_negative_int,
     parse_and_validate_args,
     write_requirements_to_file,
@@ -31,8 +32,11 @@ from proviso.main import (
 from proviso.resolver import (
     Candidate,
     MetadataUnavailableError,
+    Resolver,
     UnsupportedRequirementError,
 )
+
+PYPI = 'https://pypi.org/simple/'
 
 
 class TestBuildProjectMetadata(TestCase):
@@ -119,6 +123,31 @@ class TestFindRequirements(TestCase):
         result = find_requirements([], ['3.9', '3.10'])
 
         self.assertEqual({}, result)
+
+    def test_passes_index_urls(self):
+        """The index URLs, in order, and the session go to the Resolver."""
+        session = MagicMock()
+        index_urls = ['https://private.example.com/simple/', PYPI]
+        with patch('proviso.main.Resolver') as mock_resolver_class:
+            mock_resolver_class.return_value.resolve.return_value = {}
+            find_requirements(
+                [Requirement('a')],
+                ['3.12'],
+                session=session,
+                index_urls=index_urls,
+            )
+        mock_resolver_class.assert_called_once_with(
+            index_urls=index_urls, session=session
+        )
+
+    def test_default_index_urls(self):
+        """Without index URLs the Resolver uses its default, PyPI."""
+        with patch('proviso.main.Resolver') as mock_resolver_class:
+            mock_resolver_class.return_value.resolve.return_value = {}
+            find_requirements([Requirement('a')], ['3.12'])
+        mock_resolver_class.assert_called_once_with(
+            index_urls=None, session=None
+        )
 
     def test_resolves_for_multiple_python_versions(self):
         """Test that requirements are resolved for each Python version."""
@@ -1576,6 +1605,213 @@ class TestCacheDbSetting(TestCase):
             self.assertEqual((None, False), self.setting())
         self.assertIn('caching in memory instead', logs.output[0])
         self.assertIn('Could not determine home directory', logs.output[0])
+
+
+class TestIndexUrlsSetting(TestCase):
+    PRIVATE = 'https://private.example.com/simple/'
+    OTHER = 'https://other.example.com/simple/'
+    MIRROR = 'https://mirror.example.com/simple/'
+
+    def setting(self, index_url=None, extra_index_urls=None, environ=None):
+        with (
+            patch.dict('os.environ', environ or {}, clear=True),
+            patch('proviso.main.exit', side_effect=SystemExit(1)),
+        ):
+            return index_urls_setting(index_url, extra_index_urls)
+
+    def error(self, index_url=None, extra_index_urls=None, environ=None):
+        """Return the error logged for settings that are rejected."""
+        with (
+            self.assertLogs('proviso', level='ERROR') as logs,
+            self.assertRaises(SystemExit),
+        ):
+            self.setting(index_url, extra_index_urls, environ)
+        self.assertEqual(1, len(logs.output))
+        return logs.output[0]
+
+    def test_default(self):
+        """Without options or environment variables only PyPI is used."""
+        self.assertEqual([PYPI], self.setting())
+        # The same as the Resolver's default
+        self.assertEqual([PYPI], Resolver(session=MagicMock()).index_urls)
+        # An empty environment variable is the same as unset
+        self.assertEqual(
+            [PYPI],
+            self.setting(
+                environ={
+                    'PROVISO_INDEX_URL': ' ',
+                    'PROVISO_EXTRA_INDEX_URL': '',
+                }
+            ),
+        )
+
+    def test_index_url(self):
+        """--index-url replaces PyPI, and PROVISO_INDEX_URL."""
+        self.assertEqual([self.PRIVATE], self.setting(self.PRIVATE))
+        self.assertEqual(
+            [self.PRIVATE],
+            self.setting(
+                self.PRIVATE, environ={'PROVISO_INDEX_URL': self.MIRROR}
+            ),
+        )
+
+    def test_index_url_environment(self):
+        """PROVISO_INDEX_URL replaces PyPI."""
+        self.assertEqual(
+            [self.PRIVATE],
+            self.setting(environ={'PROVISO_INDEX_URL': f' {self.PRIVATE}\n'}),
+        )
+
+    def test_extra_index_urls(self):
+        """The extra indexes come first, in order, then the base index."""
+        self.assertEqual(
+            [self.PRIVATE, self.OTHER, PYPI],
+            self.setting(extra_index_urls=[self.PRIVATE, self.OTHER]),
+        )
+        self.assertEqual(
+            [self.OTHER, self.PRIVATE, self.MIRROR],
+            self.setting(self.MIRROR, [self.OTHER, self.PRIVATE]),
+        )
+
+    def test_extra_index_urls_environment(self):
+        """PROVISO_EXTRA_INDEX_URL is split on any whitespace."""
+        environ = {
+            'PROVISO_EXTRA_INDEX_URL': f'\n {self.PRIVATE}\t {self.OTHER} \n'
+        }
+        self.assertEqual(
+            [self.PRIVATE, self.OTHER, PYPI], self.setting(environ=environ)
+        )
+
+    def test_command_line_overrides_each_environment_variable(self):
+        """Each option overrides its own environment variable only."""
+        environ = {
+            'PROVISO_INDEX_URL': self.MIRROR,
+            'PROVISO_EXTRA_INDEX_URL': self.OTHER,
+        }
+        self.assertEqual(
+            [self.PRIVATE, self.MIRROR],
+            self.setting(extra_index_urls=[self.PRIVATE], environ=environ),
+        )
+        self.assertEqual(
+            [self.OTHER, self.PRIVATE],
+            self.setting(self.PRIVATE, environ=environ),
+        )
+        self.assertEqual(
+            [self.OTHER, self.MIRROR], self.setting(environ=environ)
+        )
+
+    def test_duplicates_dropped(self):
+        """A URL given more than once is kept where it first appears."""
+        self.assertEqual(
+            [self.PRIVATE, PYPI, self.OTHER],
+            self.setting(
+                self.OTHER, [self.PRIVATE, PYPI, self.PRIVATE, self.OTHER]
+            ),
+        )
+        self.assertEqual(
+            [PYPI],
+            self.setting(environ={'PROVISO_EXTRA_INDEX_URL': f'{PYPI} {PYPI}'}),
+        )
+
+    def test_local_http(self):
+        """http is allowed for localhost, 127.0.0.0/8 and ::1."""
+        urls = [
+            'http://localhost/simple/',
+            'http://LocalHost:8080/simple/',
+            'http://127.0.0.1:3141/root/pypi/+simple/',
+            'http://127.1.2.3/simple/',
+            'http://[::1]:8080/simple/',
+            'https://10.0.0.1/simple/',
+        ]
+        self.assertEqual(urls + [PYPI], self.setting(extra_index_urls=urls))
+
+    def test_invalid_urls(self):
+        """Anything but https, or http to the local host, is an error."""
+        for url in (
+            'http://example.com/simple/',
+            'http://10.0.0.1/simple/',
+            'http://[::2]/simple/',
+            'http://[::ffff:127.0.0.1]/simple/',
+            'http://localhost.example.com/simple/',
+            'file:///srv/simple/',
+            'ftp://example.com/simple/',
+            'example.com/simple/',
+            '/srv/simple/',
+            'https:///simple/',
+            'https://[::1/simple/',
+            '',
+        ):
+            output = self.error(url)
+            self.assertIn(
+                f'Invalid package index URL {url} from --index-url: it must '
+                'use https, or http only for localhost',
+                output,
+            )
+
+    def test_invalid_url_sources(self):
+        """The error names the option or environment variable."""
+        bad = 'http://example.com/simple/'
+        self.assertIn(
+            'from --extra-index-url', self.error(None, [self.PRIVATE, bad])
+        )
+        self.assertIn(
+            'from PROVISO_INDEX_URL',
+            self.error(environ={'PROVISO_INDEX_URL': bad}),
+        )
+        self.assertIn(
+            'from PROVISO_EXTRA_INDEX_URL',
+            self.error(environ={'PROVISO_EXTRA_INDEX_URL': f'{PYPI} {bad}'}),
+        )
+
+    def test_invalid_url_redacted(self):
+        """The error doesn't show the URL's credentials."""
+        for url, shown in (
+            (
+                'http://user:s3cret@example.com/simple/',
+                'http://***@example.com/simple/',
+            ),
+            # Without a scheme redact_urls doesn't see a URL
+            ('user:s3cret@example.com/simple/', '***@example.com/simple/'),
+            ('s3cret@example.com', '***@example.com'),
+        ):
+            output = self.error(extra_index_urls=[url])
+            self.assertNotIn('s3cret', output)
+            self.assertIn(f'Invalid package index URL {shown} from', output)
+
+    def test_logs_indexes_redacted(self):
+        """The indexes are logged at INFO in search order, redacted."""
+        with self.assertLogs('proviso', level='INFO') as logs:
+            self.setting(
+                'https://user:s3cret@private.example.com/simple/',
+                [self.OTHER],
+                environ={
+                    'PROVISO_EXTRA_INDEX_URL': (
+                        'https://__token__:s3cret@mirror.example.com/simple/'
+                    )
+                },
+            )
+        self.assertEqual(
+            [
+                'INFO:proviso:Package indexes, in search order: '
+                f'{self.OTHER}, https://***@private.example.com/simple/'
+            ],
+            logs.output,
+        )
+        with self.assertLogs('proviso', level='INFO') as logs:
+            self.setting(
+                environ={
+                    'PROVISO_EXTRA_INDEX_URL': (
+                        'https://__token__:s3cret@mirror.example.com/simple/'
+                    )
+                }
+            )
+        self.assertEqual(
+            [
+                'INFO:proviso:Package indexes, in search order: '
+                f'https://***@mirror.example.com/simple/, {PYPI}'
+            ],
+            logs.output,
+        )
 
 
 class TestNonNegativeInt(TestCase):

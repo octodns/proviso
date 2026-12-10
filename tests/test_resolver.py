@@ -3995,27 +3995,46 @@ class TestCooldownWithoutUploadTimes(TestCase):
         self.assertEqual(1, len(warnings))
         self.assertIn('no upload times for foo', warnings[0])
 
-    def test_once_per_index(self):
-        """Only the HTML index is reported when it's mixed with a JSON one.
+    def test_first_index_only(self):
+        """Only the index a package's files come from is reported.
 
-        Both serve the same files.  foo's releases are dated by the JSON
-        index, baz 1.0 has no upload time on either.
+        Both serve the same files, so each package comes from the first.
+        baz 1.0 has no upload time on either.
         """
+        session = self._session()
         resolver = Resolver(
-            index_urls=[self.JSON_INDEX, self.HTML_INDEX],
-            session=self._session(),
+            index_urls=[self.JSON_INDEX, self.HTML_INDEX], session=session
+        )
+        with self.assertNoLogs('proviso.resolver', level='WARNING'):
+            for name, version in (('foo', '2.0'), ('baz', '0.9')):
+                resolved = resolver.resolve(
+                    [Requirement(name)],
+                    python_version='3.12',
+                    exclude_newer_than=self.CUTOFF,
+                )
+                self.assertEqual(version, resolved[name]['version'])
+        self.assertFalse(
+            [url for url in session.requested if 'html.example.com' in url]
+        )
+
+        session = self._session()
+        resolver = Resolver(
+            index_urls=[self.HTML_INDEX, self.JSON_INDEX], session=session
         )
         with self.assertLogs('proviso.resolver', level='WARNING') as logs:
-            for name in ('foo', 'baz'):
+            with self.assertRaises(ResolutionImpossible):
                 resolver.resolve(
-                    [Requirement(name)],
+                    [Requirement('foo')],
                     python_version='3.12',
                     exclude_newer_than=self.CUTOFF,
                 )
         warnings = self._warnings(logs)
         self.assertEqual(1, len(warnings))
         self.assertIn(
-            f'{self.HTML_INDEX} provided no upload times for baz', warnings[0]
+            f'{self.HTML_INDEX} provided no upload times for foo', warnings[0]
+        )
+        self.assertFalse(
+            [url for url in session.requested if 'pypi.org' in url]
         )
 
     def test_project_pin(self):

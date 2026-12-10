@@ -945,13 +945,16 @@ class ConflictReporter(BaseReporter):
 
 
 class Resolver:
-    """Resolves package dependencies using PyPI."""
+    """Resolves package dependencies using package indexes, PyPI by default."""
 
     def __init__(self, index_urls=None, session=None):
         """Initialize the resolver.
 
         Args:
-            index_urls: List of package index URLs. Defaults to PyPI.
+            index_urls: List of package index URLs in search order. Each
+                          package's files come from the first that lists
+                          any, see SeriesPackageFinder.find_all. Defaults to
+                          PyPI.
             session: Optional httpx2.Client for making requests. If None, creates a new CachingClient.
         """
         if index_urls is None:

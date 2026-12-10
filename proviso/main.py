@@ -1,12 +1,14 @@
 from argparse import ArgumentParser, ArgumentTypeError
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address, ip_network
 from itertools import combinations
 from logging import DEBUG, ERROR, INFO, WARNING, basicConfig, getLogger
 from os import getcwd, getenv
 from os.path import dirname, expanduser, join
 from sqlite3 import Error as SqliteError
 from sys import argv, exit
+from urllib.parse import urlsplit
 
 import httpx2
 from build import BuildBackendException
@@ -32,6 +34,11 @@ from proviso.utils import (
 )
 
 log = getLogger('proviso')
+
+DEFAULT_INDEX_URL = 'https://pypi.org/simple/'
+
+# The local addresses unearth accepts an http index on, along with localhost
+LOOPBACK_V4 = ip_network('127.0.0.0/8')
 
 
 def build_project_metadata(directory):
@@ -97,6 +104,82 @@ def cache_db_setting(cache_db, no_cache):
             f'instead: {e}'
         )
         return None, False
+
+
+def _shown_url(url):
+    """Return a URL for a message, with any credentials redacted.
+
+    redact_urls only finds a URL with a scheme, so without one everything up
+    to the last @ is redacted here.
+    """
+    shown = redact_urls(url)
+    if shown == url and '@' in url:
+        shown = f'***@{url.rpartition("@")[2]}'
+    return shown
+
+
+def _secure_index_url(url):
+    """Return whether an index URL is https, or http to the local host.
+
+    unearth silently skips an index with any other origin, see
+    CachingClient.iter_secure_origins.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if parts.scheme == 'https':
+        return True
+    if parts.scheme != 'http':
+        return False
+    if host == 'localhost':
+        return True
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    return address in LOOPBACK_V4 or address == ip_address('::1')
+
+
+def index_urls_setting(index_url, extra_index_urls):
+    """Return the package index URLs to use, in search order.
+
+    That's the extra indexes in the order given, then the base index.
+    --index-url takes precedence over PROVISO_INDEX_URL, which defaults to
+    PyPI, and --extra-index-url over PROVISO_EXTRA_INDEX_URL, which is split
+    on whitespace. An empty PROVISO_INDEX_URL is the same as unset. A URL
+    given more than once is kept where it first appears. Logs an error and
+    exits for a URL that isn't https, or http to the local host.
+    """
+    if extra_index_urls is not None:
+        extras = [(url, '--extra-index-url') for url in extra_index_urls]
+    else:
+        extras = [
+            (url, 'PROVISO_EXTRA_INDEX_URL')
+            for url in (getenv('PROVISO_EXTRA_INDEX_URL') or '').split()
+        ]
+    if index_url is not None:
+        base = (index_url, '--index-url')
+    elif (getenv('PROVISO_INDEX_URL') or '').strip():
+        base = (getenv('PROVISO_INDEX_URL').strip(), 'PROVISO_INDEX_URL')
+    else:
+        base = (DEFAULT_INDEX_URL, None)
+
+    for url, source in extras + [base]:
+        if not _secure_index_url(url):
+            log.error(
+                f'Invalid package index URL {_shown_url(url)} from {source}: '
+                'it must use https, or http only for localhost'
+            )
+            exit(1)
+
+    index_urls = list(dict.fromkeys(url for url, _ in extras + [base]))
+    shown = ', '.join(redact_urls(url) for url in index_urls)
+    log.info(f'Package indexes, in search order: {shown}')
+    return index_urls
 
 
 def _http_error_detail(error):
@@ -187,6 +270,7 @@ def find_requirements(
     extras=(),
     build_sdists=False,
     project_name=None,
+    index_urls=None,
 ):
 
     if not requirements:
@@ -215,7 +299,7 @@ def find_requirements(
     log.info(f'Requirements: {", ".join(shown)}')
 
     # Create one resolver instance (shared session across all Python versions)
-    resolver = Resolver(session=session)
+    resolver = Resolver(index_urls=index_urls, session=session)
 
     # Collect versions: versions[package][version] = [python_versions]
     versions = defaultdict(lambda: defaultdict(list))
@@ -445,6 +529,17 @@ def main():  # pragma: no cover
         help='Use in-memory HTTP caching for this run instead of a persistent cache, ignoring PROVISO_CACHE_DB.',
     )
     parser.add_argument(
+        '--index-url',
+        default=None,
+        help=f'Base URL of the package index (PEP 503 simple API) to resolve against, searched after any --extra-index-url. If not specified, checks the PROVISO_INDEX_URL environment variable. Default: {DEFAULT_INDEX_URL}',
+    )
+    parser.add_argument(
+        '--extra-index-url',
+        action='append',
+        default=None,
+        help='URL of a package index to search before --index-url. Repeat for several, searched in the order given. If not specified, checks the PROVISO_EXTRA_INDEX_URL environment variable, a whitespace-separated list. Each package comes from the first index that has any files for it.',
+    )
+    parser.add_argument(
         '--cooldown-days',
         type=non_negative_int,
         default=7,
@@ -478,6 +573,8 @@ def main():  # pragma: no cover
     # Suppress verbose httpx2 logging unless we're in DEBUG mode
     if args.level != 'DEBUG':
         getLogger('httpx2').setLevel(WARNING)
+
+    index_urls = index_urls_setting(args.index_url, args.extra_index_url)
 
     cache_db_path, requested = cache_db_setting(args.cache_db, args.no_cache)
     # A cache the user asked for must work, the default one is best effort
@@ -522,6 +619,7 @@ def main():  # pragma: no cover
             extras=parsed['extras'],
             build_sdists=args.build_sdists,
             project_name=metadata.name,
+            index_urls=index_urls,
         )
 
         write_requirements_to_file(

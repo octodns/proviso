@@ -1,6 +1,6 @@
 ## Proviso requirements.txt management
 
-A tool for managing requirements.txt version pinning and updating. Proviso extracts dependencies from your project's setup.py or pyproject.toml, resolves all transitive dependencies using PyPI, and generates a fully pinned requirements.txt file that works across multiple Python versions.
+A tool for managing requirements.txt version pinning and updating. Proviso extracts dependencies from your project's setup.py or pyproject.toml, resolves all transitive dependencies using PyPI or the package indexes you choose, and generates a fully pinned requirements.txt file that works across multiple Python versions.
 
 ### Installation
 
@@ -40,7 +40,7 @@ proviso
 
 This will:
 1. Read dependencies from your project's setup.py or pyproject.toml
-2. Resolve all transitive dependencies from PyPI
+2. Resolve all transitive dependencies from PyPI, or the [package indexes](#package-indexes) you choose
 3. Generate a requirements.txt with pinned versions that work across all currently active Python versions (queried from endoflife.date)
 
 #### Common options
@@ -101,6 +101,60 @@ Pre-releases are skipped unless a requirement's specifier names one, such as
 ```bash
 proviso --pre
 ```
+
+#### Package indexes
+
+proviso resolves against PyPI by default. To use another package index, such
+as a private one or a mirror, give its URL with `--index-url`. To add indexes
+that are searched before it, give `--extra-index-url` once for each:
+
+```bash
+proviso --index-url https://mirror.example.com/simple/ \
+  --extra-index-url https://private.example.com/simple/
+```
+
+The `PROVISO_INDEX_URL` and `PROVISO_EXTRA_INDEX_URL` environment variables do
+the same. `PROVISO_EXTRA_INDEX_URL` takes a list of URLs separated by
+whitespace. Each option on the command line overrides its own environment
+variable.
+
+proviso searches the extra indexes in the order given, then the
+`--index-url` index. Each package comes from the first index that lists any
+files for it, even if they're all too new, yanked, or not compatible with the
+target Python. An index that doesn't have the package, because it returns a
+404 or an empty page, is skipped. proviso doesn't consult the later indexes for
+that package, so a private package can't be replaced by a public package with
+the same name and a higher version (dependency confusion). An index that fails
+for another reason, such as a 401 or a 500, isn't skipped: the package has no
+files and proviso fails to resolve it.
+
+Index URLs must use HTTPS. Plain HTTP is only accepted for `localhost`,
+`127.0.0.0/8`, and `::1`.
+
+To authenticate, put the credentials in the URL, such as
+`https://user:token@private.example.com/simple/`, or in `~/.netrc`. Prefer the
+environment variables to the command line for a URL with a token, so the token
+doesn't show up in your shell history or process list:
+
+```bash
+export PROVISO_EXTRA_INDEX_URL=https://__token__:${TOKEN}@private.example.com/simple/
+proviso
+```
+
+proviso never writes credentials to the HTTP cache, its log messages, or the
+requirements file. On a 401 it fails rather than prompting for them. If the
+Python `keyring` package or command is available, unearth may look up
+credentials there.
+
+The dependency cooldown needs upload times, which an index that only serves the
+HTML "simple" API doesn't give. See the cooldown description under
+[Common options](#common-options).
+
+The requirements file doesn't record the indexes, so install it with the same
+index configuration. Note that pip's `--extra-index-url` takes the best version
+across all indexes, while proviso pinned each package against the first index
+that has it. The pins keep pip to the same versions, but pip can still install
+a file of the same version from another index.
 
 #### Platform-specific output
 
@@ -195,7 +249,8 @@ that can't be used is an error.
 ```console
 usage: proviso [-h] [--directory DIRECTORY] [--extras EXTRAS] [--python-versions PYTHON_VERSIONS] [--filename FILENAME]
                [--level {DEBUG,ERROR,INFO,WARNING,debug,error,info,warning}] [--header HEADER] [--cache-db CACHE_DB |
-               --no-cache] [--cooldown-days COOLDOWN_DAYS] [--pre] [--build-sdists]
+               --no-cache] [--index-url INDEX_URL] [--extra-index-url EXTRA_INDEX_URL] [--cooldown-days COOLDOWN_DAYS]
+               [--pre] [--build-sdists]
 
 Extract project requirements, resolve dependencies, and manage requirements.txt
 
@@ -218,6 +273,14 @@ options:
                         environment variable. If neither is set, uses http-cache.db in the per-user cache directory, for
                         example ~/.cache/proviso/. An empty value uses in-memory caching.
   --no-cache            Use in-memory HTTP caching for this run instead of a persistent cache, ignoring PROVISO_CACHE_DB.
+  --index-url INDEX_URL
+                        Base URL of the package index (PEP 503 simple API) to resolve against, searched after any --extra-
+                        index-url. If not specified, checks the PROVISO_INDEX_URL environment variable. Default:
+                        https://pypi.org/simple/
+  --extra-index-url EXTRA_INDEX_URL
+                        URL of a package index to search before --index-url. Repeat for several, searched in the order
+                        given. If not specified, checks the PROVISO_EXTRA_INDEX_URL environment variable, a whitespace-
+                        separated list. Each package comes from the first index that has any files for it.
   --cooldown-days COOLDOWN_DAYS
                         Exclude releases first uploaded within this many days (dependency cooldown). Files added later to
                         an older release are still used, and a version the project pins exactly with == or === is exempt.
@@ -232,7 +295,7 @@ options:
 #### Features
 
 - **Multi-version support**: Generates a single requirements.txt that works across multiple Python versions, using environment markers (e.g., `package==1.0.0; python_version=='3.10'`) when different versions are needed
-- **Complete dependency resolution**: Recursively resolves all transitive dependencies from PyPI
+- **Complete dependency resolution**: Recursively resolves all transitive dependencies from PyPI or other package indexes
 - **Dependency cooldown**: Skips releases published within the last 7 days by default so brand-new releases don't get pinned immediately, configurable with `--cooldown-days` (`0` disables it)
 - **Stable releases by default**: Skips pre-releases unless a requirement asks for one or `--pre` is passed
 - **Automatic Python version detection**: Uses endoflife.date API to determine currently active Python versions
