@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit, urlunsplit
 
+import httpx2
 from packaging.markers import default_environment
 from packaging.metadata import InvalidMetadata, Metadata
 from packaging.requirements import Requirement
@@ -960,7 +961,9 @@ class Resolver:
         if index_urls is None:
             index_urls = ['https://pypi.org/simple/']
 
-        self.index_urls = index_urls
+        # Normalized as requests will be, e.g. a space in the credentials
+        # becomes %20, so redact_urls finds the URL wherever it's logged
+        self.index_urls = [str(httpx2.URL(url)) for url in index_urls]
 
         # Use provided session or create a new CachingClient
         if session is None:
@@ -968,7 +971,7 @@ class Resolver:
         self._session = session
         # Never prompt for credentials, a 401 is an error like any other
         self._session.auth = MultiDomainBasicAuth(
-            prompting=False, index_urls=index_urls
+            prompting=False, index_urls=self.index_urls
         )
         # Shared by every provider this resolver creates, see PyPIProvider
         self._file_requires_dist_cache = {}

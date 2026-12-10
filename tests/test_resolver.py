@@ -38,6 +38,7 @@ from proviso.resolver import (
     redact_requirement,
     split_identifier,
 )
+from proviso.utils import redact_urls
 
 # Lightweight stand-in for resolvelib's RequirementInformation namedtuple.
 # resolvelib defines RequirementInformation(requirement, parent); we use the
@@ -1159,6 +1160,23 @@ class TestResolver(TestCase):
                 mock_auth.assert_called_once_with(
                     prompting=False, index_urls=custom_urls
                 )
+
+    def test_init_normalizes_index_urls(self):
+        """Index URLs are normalized, so a space in credentials is encoded."""
+        with patch('proviso.resolver.CachingClient'):
+            with patch('proviso.resolver.MultiDomainBasicAuth') as mock_auth:
+                resolver = Resolver(
+                    index_urls=['https://user:to ken@private.example/simple/']
+                )
+
+        expected = ['https://user:to%20ken@private.example/simple/']
+        self.assertEqual(expected, resolver.index_urls)
+        mock_auth.assert_called_once_with(prompting=False, index_urls=expected)
+        # so it's redacted wherever it's logged
+        self.assertEqual(
+            'https://***@private.example/simple/',
+            redact_urls(resolver.index_urls[0]),
+        )
 
     def test_unauthorized_does_not_prompt(self):
         """A 401 is returned as is, never prompting for credentials."""
