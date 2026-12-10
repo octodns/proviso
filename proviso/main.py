@@ -169,6 +169,14 @@ def index_urls_setting(index_url, extra_index_urls):
         base = (DEFAULT_INDEX_URL, None)
 
     for url, source in extras + [base]:
+        if any(c.isspace() for c in url):
+            # No valid URL has any, and redact_urls can't find credentials
+            # in a URL that does
+            log.error(
+                f'Invalid package index URL {_shown_url(url)} from {source}: '
+                'it must not contain whitespace, percent-encode it as %20'
+            )
+            exit(1)
         if not _secure_index_url(url):
             log.error(
                 f'Invalid package index URL {_shown_url(url)} from {source}: '

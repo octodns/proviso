@@ -1778,6 +1778,20 @@ class TestIndexUrlsSetting(TestCase):
             self.assertNotIn('s3cret', output)
             self.assertIn(f'Invalid package index URL {shown} from', output)
 
+    def test_whitespace_rejected(self):
+        """A URL with whitespace is an error, its credentials redacted."""
+        for url in (
+            'https://user:to ken@private.example.com/simple/',
+            'https://user:to\tken@private.example.com/simple/',
+        ):
+            output = self.error(index_url=url)
+            self.assertNotIn('ken', output)
+            self.assertIn(
+                'Invalid package index URL ***@private.example.com/simple/ '
+                'from --index-url: it must not contain whitespace',
+                output,
+            )
+
     def test_logs_indexes_redacted(self):
         """The indexes are logged at INFO in search order, redacted."""
         with self.assertLogs('proviso', level='INFO') as logs:
