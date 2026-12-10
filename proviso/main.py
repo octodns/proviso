@@ -1,12 +1,15 @@
+import re
 from argparse import ArgumentParser, ArgumentTypeError
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address, ip_network
 from itertools import combinations
 from logging import DEBUG, ERROR, INFO, WARNING, basicConfig, getLogger
 from os import getcwd, getenv
 from os.path import dirname, expanduser, join
 from sqlite3 import Error as SqliteError
 from sys import argv, exit
+from urllib.parse import urlsplit
 
 import httpx2
 from build import BuildBackendException
@@ -24,9 +27,27 @@ from proviso.resolver import (
     redact_requirement,
 )
 from proviso.series import PythonSeries
-from proviso.utils import CachingClient, default_cache_db_path
+from proviso.utils import (
+    CachingClient,
+    RedactingFilter,
+    default_cache_db_path,
+    redact_urls,
+)
 
 log = getLogger('proviso')
+
+DEFAULT_INDEX_URL = 'https://pypi.org/simple/'
+
+# The local addresses unearth accepts an http index on, along with localhost
+LOOPBACK_V4 = ip_network('127.0.0.0/8')
+
+# A URL's scheme, as redact_urls finds it
+URL_SCHEME = re.compile(r'[a-zA-Z][a-zA-Z0-9+.-]*://')
+# What follows the scheme up to the end of the authority
+URL_AUTHORITY_END = re.compile(r'[^/?#]*')
+
+INSECURE_INDEX_URL = 'it must use https, or http only for localhost'
+INVALID_INDEX_URL = "it isn't a valid URL, check its host and port"
 
 
 def build_project_metadata(directory):
@@ -94,19 +115,162 @@ def cache_db_setting(cache_db, no_cache):
         return None, False
 
 
+def _url_scheme(url):
+    """Return a URL's scheme with its ://, or None if it doesn't have one."""
+    match = URL_SCHEME.match(url)
+    return match.group(0) if match else None
+
+
+def _shown_url(url):
+    """Return a URL for a message, with anything that may be credentials
+    redacted.
+
+    Only for a URL with a scheme, see _url_scheme. If it has an @ anywhere,
+    everything between the scheme and the last @ is redacted, so it's safe
+    however malformed the URL is.
+    """
+    if '@' not in url:
+        return url
+    return f'{_url_scheme(url)}***@{url.rpartition("@")[2]}'
+
+
+def _index_url_problem(url):
+    """Return why an index URL with a scheme can't be used, or None.
+
+    It must be https, or http to the local host, since unearth silently skips
+    an index with any other origin, see CachingClient.iter_secure_origins.
+    urlsplit and httpx2 must also agree on its host, so the host checked here
+    is the one requested.
+    """
+    scheme = _url_scheme(url)
+    if scheme.lower() not in ('https://', 'http://'):
+        return INSECURE_INDEX_URL
+    after_scheme = url[len(scheme) :]
+    authority = URL_AUTHORITY_END.match(after_scheme).group(0)
+    if '@' in after_scheme[len(authority) :]:
+        # Usually credentials with an unencoded /, ? or #, which end the
+        # authority, so they can't be told from the rest of the URL
+        return (
+            'it has an @ after the host, percent-encode an @ in its path or '
+            'query as %40, and any /, ?, # and @ in its credentials, e.g. / '
+            'as %2F'
+        )
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        parts.port
+        parsed = httpx2.URL(url)
+    except (ValueError, httpx2.InvalidURL):
+        return INVALID_INDEX_URL
+    if host not in (parsed.host, parsed.raw_host.decode()):
+        return INVALID_INDEX_URL
+    if parts.scheme == 'http' and not _local_host(host):
+        return INSECURE_INDEX_URL
+    return None
+
+
+def _local_host(host):
+    """Return whether host is localhost, 127.0.0.0/8 or ::1."""
+    if host == 'localhost':
+        return True
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    return address in LOOPBACK_V4 or address == ip_address('::1')
+
+
+def index_urls_setting(index_url, extra_index_urls):
+    """Return the package index URLs to use, in search order.
+
+    That's the extra indexes in the order given, then the base index.
+    --index-url takes precedence over PROVISO_INDEX_URL, which defaults to
+    PyPI, and --extra-index-url over PROVISO_EXTRA_INDEX_URL, which is split
+    on whitespace. An empty PROVISO_INDEX_URL is the same as unset, and an
+    empty --extra-index-url is ignored, so it can override
+    PROVISO_EXTRA_INDEX_URL with no extra indexes. A URL given more than once
+    is kept where it first appears. Logs an error and exits for a URL that
+    can't be used, see _index_url_problem.
+    """
+    # (url, source, 1-based position in a source of several URLs)
+    if extra_index_urls is not None:
+        extras = [
+            (url, '--extra-index-url', i)
+            for i, url in enumerate(extra_index_urls, 1)
+            if url
+        ]
+    else:
+        extras = [
+            (url, 'PROVISO_EXTRA_INDEX_URL', i)
+            for i, url in enumerate(
+                (getenv('PROVISO_EXTRA_INDEX_URL') or '').split(), 1
+            )
+        ]
+    if index_url is not None:
+        base = (index_url, '--index-url', None)
+    elif (getenv('PROVISO_INDEX_URL') or '').strip():
+        base = (getenv('PROVISO_INDEX_URL').strip(), 'PROVISO_INDEX_URL', None)
+    else:
+        base = (DEFAULT_INDEX_URL, None, None)
+    entries = extras + [base]
+
+    # Checked for every URL first, so a piece of a URL that
+    # PROVISO_EXTRA_INDEX_URL split on its whitespace is reported, rather
+    # than the URL's start, which is shown
+    for url, source, position in entries:
+        if not _url_scheme(url):
+            # Never shown, it may be anything, e.g. part of a password
+            where = f'entry {position} of {source}' if position else source
+            message = f"Invalid package index URL: {where} isn't a URL"
+            if source == 'PROVISO_EXTRA_INDEX_URL':
+                message += (
+                    f', {source} is split on whitespace, so percent-encode '
+                    'any whitespace in a URL as %20'
+                )
+            log.error(message)
+            exit(1)
+
+    for url, source, position in entries:
+        if any(c.isspace() for c in url):
+            problem = 'it must not contain whitespace, percent-encode it as %20'
+        else:
+            problem = _index_url_problem(url)
+        if problem:
+            if source.startswith('--'):
+                # Already on the command line, so shown, redacted
+                where = f'{_shown_url(url)} from {source}'
+            else:
+                # Never shown, a split PROVISO_EXTRA_INDEX_URL can leave any
+                # piece of a URL, credentials included, looking like one
+                where = f'entry {position} of {source}' if position else source
+            log.error(f'Invalid package index URL {where}: {problem}')
+            exit(1)
+
+    index_urls = list(dict.fromkeys(url for url, _, _ in entries))
+    shown = ', '.join(_shown_url(url) for url in index_urls)
+    log.info(f'Package indexes, in search order: {shown}')
+    return index_urls
+
+
 def _http_error_detail(error):
-    """Describe an httpx2 transport or status error without the URL."""
+    """Describe an httpx2 transport or status error without the URL.
+
+    Any URL in a transport error's text has its credentials redacted.
+    """
     if isinstance(error, httpx2.HTTPStatusError):
         response = error.response
         return f'HTTP {response.status_code} {response.reason_phrase}'
-    return str(error) or type(error).__name__
+    return redact_urls(str(error)) or type(error).__name__
 
 
 def _http_error_message(error):
-    """Describe an httpx2 transport or status error, naming the URL if known."""
+    """Describe an httpx2 transport or status error, naming the URL if known.
+
+    The URL's credentials, if any, are redacted.
+    """
     detail = _http_error_detail(error)
     try:
-        return f'{error.request.url}: {detail}'
+        return f'{redact_urls(str(error.request.url))}: {detail}'
     except RuntimeError:
         # the request was never attached to the error
         return detail
@@ -176,6 +340,8 @@ def find_requirements(
     extras=(),
     build_sdists=False,
     project_name=None,
+    index_urls=None,
+    keyring=False,
 ):
 
     if not requirements:
@@ -204,7 +370,7 @@ def find_requirements(
     log.info(f'Requirements: {", ".join(shown)}')
 
     # Create one resolver instance (shared session across all Python versions)
-    resolver = Resolver(session=session)
+    resolver = Resolver(index_urls=index_urls, session=session, keyring=keyring)
 
     # Collect versions: versions[package][version] = [python_versions]
     versions = defaultdict(lambda: defaultdict(list))
@@ -356,14 +522,13 @@ def parse_and_validate_args(metadata, args, session=None):
     else:
         output_path = join(directory, filename)
 
-    # Build the header
+    # Build the header, without the credentials of any URL on the command line
+    command_line = redact_urls(' '.join(argv))
     if args.header is None:
         # Default header
-        command_line = ' '.join(argv)
         header = f'# DO NOT EDIT THIS FILE DIRECTLY - use {command_line}\n'
     else:
         # User-provided header, replace [command line] placeholder
-        command_line = ' '.join(argv)
         header = args.header.replace('[command line]', command_line)
         if header and not header.endswith('\n'):
             header += '\n'
@@ -435,6 +600,24 @@ def main():  # pragma: no cover
         help='Use in-memory HTTP caching for this run instead of a persistent cache, ignoring PROVISO_CACHE_DB.',
     )
     parser.add_argument(
+        '--index-url',
+        default=None,
+        help=f'Base URL of the package index (PEP 503 simple API) to resolve against, searched after any --extra-index-url. If not specified, checks the PROVISO_INDEX_URL environment variable. Default: {DEFAULT_INDEX_URL}',
+    )
+    parser.add_argument(
+        '--extra-index-url',
+        action='append',
+        default=None,
+        help='URL of a package index to search before --index-url. Repeat for several, searched in the order given. If not specified, checks the PROVISO_EXTRA_INDEX_URL environment variable, a whitespace-separated list. An empty value is ignored, so --extra-index-url "" '
+        'means no extra indexes. Each package comes from the first index that has any files for it.',
+    )
+    parser.add_argument(
+        '--keyring',
+        action='store_true',
+        default=False,
+        help='On a 401 from a package index, look up credentials with the keyring package or command, as pip does. Off by default because a keyring backend may prompt or block.',
+    )
+    parser.add_argument(
         '--cooldown-days',
         type=non_negative_int,
         default=7,
@@ -461,10 +644,15 @@ def main():  # pragma: no cover
         format='%(asctime)s [%(levelname)-8s] %(message)s',
         datefmt='%Y-%m-%dT%H:%M:%S',
     )
+    # Keep index credentials out of every log message, proviso's or not
+    for handler in getLogger().handlers:
+        handler.addFilter(RedactingFilter())
 
     # Suppress verbose httpx2 logging unless we're in DEBUG mode
     if args.level != 'DEBUG':
         getLogger('httpx2').setLevel(WARNING)
+
+    index_urls = index_urls_setting(args.index_url, args.extra_index_url)
 
     cache_db_path, requested = cache_db_setting(args.cache_db, args.no_cache)
     # A cache the user asked for must work, the default one is best effort
@@ -509,6 +697,8 @@ def main():  # pragma: no cover
             extras=parsed['extras'],
             build_sdists=args.build_sdists,
             project_name=metadata.name,
+            index_urls=index_urls,
+            keyring=args.keyring,
         )
 
         write_requirements_to_file(

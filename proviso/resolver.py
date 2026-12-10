@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit, urlunsplit
 
+import httpx2
 from packaging.markers import default_environment
 from packaging.metadata import InvalidMetadata, Metadata
 from packaging.requirements import Requirement
@@ -25,9 +26,34 @@ from .builder import (
     wheel_metadata,
 )
 from .series import IndexCache, PythonSeries, SeriesPackageFinder
-from .utils import CachingClient
+from .utils import CachingClient, redact_urls
 
 log = getLogger('proviso.resolver')
+
+
+class IndexAuth(MultiDomainBasicAuth):
+    """unearth's index authentication, with keyring lookups opt-in.
+
+    unearth looks credentials up in keyring after a 401, through the Python
+    keyring package or a keyring command, either of which may prompt for an
+    unlock or block.  Unless keyring is enabled that's never done.  Credentials
+    in a URL and netrc are used as unearth does, and it never prompts here.
+
+    This overrides unearth's private _get_new_credentials, the one place
+    that decides whether to consult keyring, called from both auth_flow and
+    handle_401 with allow_keyring=True.  TestUnearthPrivateSurface in
+    tests/test_resolver.py fails if its signature changes.
+    """
+
+    def __init__(self, index_urls=(), keyring=False):
+        super().__init__(prompting=False, index_urls=index_urls)
+        self.use_keyring = keyring
+
+    def _get_new_credentials(self, original_url, **kwargs):
+        if not self.use_keyring:
+            kwargs['allow_keyring'] = False
+        return super()._get_new_credentials(original_url, **kwargs)
+
 
 # The following constant and the narrow_requirement_selection / get_preference
 # methods on PyPIProvider are ported from pip's PipProvider implementation:
@@ -773,8 +799,12 @@ class PyPIProvider(AbstractProvider):
                     link, location, download_dir=Path(tmpdir) / 'download'
                 )
             except Exception as e:
+                # e.g. an httpx2 error, whose text can include the URL
                 raise MetadataUnavailableError(
-                    name, version, f'downloading {link.redacted} failed: {e}'
+                    name,
+                    version,
+                    f'downloading {link.redacted} failed: '
+                    f'{redact_urls(str(e))}',
                 ) from e
 
             try:
@@ -941,25 +971,36 @@ class ConflictReporter(BaseReporter):
 
 
 class Resolver:
-    """Resolves package dependencies using PyPI."""
+    """Resolves package dependencies using package indexes, PyPI by default."""
 
-    def __init__(self, index_urls=None, session=None):
+    def __init__(self, index_urls=None, session=None, keyring=False):
         """Initialize the resolver.
 
         Args:
-            index_urls: List of package index URLs. Defaults to PyPI.
+            index_urls: List of package index URLs in search order. Each
+                          package's files come from the first that lists
+                          any, see SeriesPackageFinder.find_all. Defaults to
+                          PyPI.
             session: Optional httpx2.Client for making requests. If None, creates a new CachingClient.
+            keyring: Whether to look up credentials in keyring after a 401
+                       from an index. Off by default as a keyring backend may
+                       prompt or block.
         """
         if index_urls is None:
             index_urls = ['https://pypi.org/simple/']
 
-        self.index_urls = index_urls
+        # Normalized as requests will be, e.g. a space in the credentials
+        # becomes %20, so redact_urls finds the URL wherever it's logged
+        self.index_urls = [str(httpx2.URL(url)) for url in index_urls]
 
         # Use provided session or create a new CachingClient
         if session is None:
             session = CachingClient()
         self._session = session
-        self._session.auth = MultiDomainBasicAuth(index_urls=index_urls)
+        # Never prompt for credentials, a 401 is an error like any other
+        self._session.auth = IndexAuth(
+            index_urls=self.index_urls, keyring=keyring
+        )
         # Shared by every provider this resolver creates, see PyPIProvider
         self._file_requires_dist_cache = {}
         self._index_requires_dist_cache = {}

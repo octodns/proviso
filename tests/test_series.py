@@ -9,7 +9,10 @@ from packaging.markers import Marker, default_environment
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 from unearth import PackageFinder, TargetPython
-from unearth.collector import collect_links_from_location
+from unearth.collector import (
+    SUPPORTED_CONTENT_TYPES,
+    collect_links_from_location,
+)
 from unearth.evaluator import Evaluator, LinkMismatchError
 from unearth.fetchers import DEFAULT_SECURE_ORIGINS
 from unearth.link import Link
@@ -535,13 +538,16 @@ def _json_index(pages):
     """Return a session serving PEP 691 index pages.
 
     pages maps a page URL to its file entries.  Every URL requested is added
-    to the session's requested list, and one in its failing set gets a 500.
+    to the session's requested list, one in its failing set gets a 500 and
+    one in its responses dict gets that response.
     """
 
     def handler(request):
         session.requested.append(str(request.url))
         if str(request.url) in session.failing:
             return httpx2.Response(500)
+        if str(request.url) in session.responses:
+            return session.responses[str(request.url)]
         return httpx2.Response(
             200,
             headers={'Content-Type': 'application/vnd.pypi.simple.v1+json'},
@@ -555,6 +561,7 @@ def _json_index(pages):
     session.iter_secure_origins = lambda: iter(DEFAULT_SECURE_ORIGINS)
     session.requested = []
     session.failing = set()
+    session.responses = {}
     return session
 
 
@@ -571,10 +578,10 @@ def _file(filename, host='files.example.com', **kwargs):
 class TestUnearthPrivateSurface(TestCase):
     """Fail if unearth changes the private methods SeriesPackageFinder uses.
 
-    SeriesPackageFinder.find_all lists a package's files as unearth's
-    find_matches does, but from index pages kept in an IndexCache.  It uses
-    unearth's private PackageFinder._build_index_page_link and _sort_key to
-    do so.  These tests use the real unearth machinery so an unearth upgrade
+    SeriesPackageFinder.find_all lists a package's files from the first
+    index that has any, as unearth's find_matches does with that index
+    alone, but from index pages kept in an IndexCache.  It uses unearth's
+    private PackageFinder._build_index_page_link and _sort_key to do so.  These tests use the real unearth machinery so an unearth upgrade
     that changes them, or how find_matches lists files, is caught here rather
     than as different candidates.
     """
@@ -643,40 +650,76 @@ class TestUnearthPrivateSurface(TestCase):
         self.assertIn(
             'package_name', [f.name for f in fields(Evaluator)], self.MESSAGE
         )
+        self.assertIn(
+            'application/vnd.pypi.simple.v1+json',
+            SUPPORTED_CONTENT_TYPES,
+            self.MESSAGE,
+        )
+
+    def _results(self, method, pages, indexes, py_ver):
+        finder = SeriesPackageFinder(
+            session=_json_index(pages),
+            index_urls=indexes,
+            target_python=TargetPython(py_ver=py_ver),
+        )
+        if method == 'find_matches':
+            found = finder.find_matches(
+                'Foo', allow_yanked=True, allow_prereleases=True
+            )
+        else:
+            found = finder.find_all('Foo')
+        return [(p.name, p.version, p.link.url) for p in found]
 
     def test_same_as_find_matches(self):
+        first, second = self.INDEXES
+        # The first index without a page for foo, an empty one
+        without_first = {
+            page: files
+            for page, files in self.PAGES.items()
+            if not page.startswith(first)
+        }
         for py_ver in ((3, 12), (3, 13)):
-            finder = SeriesPackageFinder(
-                session=_json_index(self.PAGES),
-                index_urls=self.INDEXES,
-                target_python=TargetPython(py_ver=py_ver),
-            )
-            expected = [
-                (p.name, p.version, p.link.url)
-                for p in finder.find_matches(
-                    'Foo', allow_yanked=True, allow_prereleases=True
+            # Each index on its own gives what find_matches gives
+            by_index = {}
+            for index in self.INDEXES:
+                expected = self._results(
+                    'find_matches', self.PAGES, [index], py_ver
                 )
-            ]
+                self.assertEqual(
+                    expected,
+                    self._results('find_all', self.PAGES, [index], py_ver),
+                    self.MESSAGE,
+                )
+                self.assertTrue(expected, py_ver)
+                by_index[index] = expected
+            self.assertNotEqual(by_index[first], by_index[second])
+            # With both, the first index that has the package wins
             self.assertEqual(
-                expected,
-                [
-                    (p.name, p.version, p.link.url)
-                    for p in finder.find_all('Foo')
-                ],
+                by_index[first],
+                self._results('find_all', self.PAGES, self.INDEXES, py_ver),
+                self.MESSAGE,
+            )
+            self.assertEqual(
+                by_index[second],
+                self._results('find_all', without_first, self.INDEXES, py_ver),
                 self.MESSAGE,
             )
             # The files cover what the comparison is meant to
-            urls = [url for _, _, url in expected]
+            urls = [url for _, _, url in by_index[first]]
             for filename in (
                 'files.example.com/foo-3.0b1-py3-none-any.whl',
                 'files.example.com/foo-2.0.tar.gz',
-                'mirror.example.com/foo-2.0-py3-none-any.whl',
+                'files.example.com/foo-2.0-py3-none-any.whl',
                 'files.example.com/foo-1.5-py3-none-any.whl',
                 'files.example.com/foo-2.1+local.1-py3-none-any.whl',
                 'files.example.com/foo-2.0-1-py3-none-any.whl',
                 'files.example.com/foo-1.8-py3-none-any.whl',
             ):
                 self.assertIn(f'https://{filename}', urls, py_ver)
+            self.assertIn(
+                'https://mirror.example.com/foo-1.9.tar.gz',
+                [url for _, _, url in by_index[second]],
+            )
             # Each target has a file the other can't use
             self.assertEqual(
                 py_ver == (3, 12),
@@ -766,12 +809,21 @@ class TestIndexCache(TestCase):
         )
         self.assertEqual([self.PAGE, self.PAGE], session.requested)
 
-    def test_empty_page_not_kept(self):
+    def test_empty_page_kept(self):
         session = _json_index({})
         index_cache = IndexCache()
         for finder in self._finders(session, index_cache):
             self.assertEqual([], finder.find_all('foo'))
-        self.assertEqual([self.PAGE, self.PAGE], session.requested)
+        self.assertEqual([self.PAGE], session.requested)
+
+    def test_missing_page_kept(self):
+        session = _json_index(self.PAGES)
+        session.responses[self.PAGE] = httpx2.Response(404)
+        index_cache = IndexCache()
+        with self.assertNoLogs('unearth', level='WARNING'):
+            for finder in self._finders(session, index_cache):
+                self.assertEqual([], finder.find_all('foo'))
+        self.assertEqual([self.PAGE], session.requested)
 
     def test_request_error_raised(self):
         def handler(request):
@@ -782,3 +834,184 @@ class TestIndexCache(TestCase):
         for finder in self._finders(session, IndexCache()):
             with self.assertRaises(httpx2.ConnectError):
                 finder.find_all('foo')
+
+
+class TestFirstIndex(TestCase):
+    """A package's files come from the first index that lists any."""
+
+    PRIVATE = 'https://private.example.com/simple/'
+    PUBLIC = 'https://public.example.com/simple/'
+    PRIVATE_PAGE = 'https://private.example.com/simple/foo/'
+    PUBLIC_PAGE = 'https://public.example.com/simple/foo/'
+
+    UPLOAD = datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+    PUBLIC_FILES = [
+        _file(
+            'foo-1.0-py3-none-any.whl',
+            host='public.example.com',
+            **{'upload-time': UPLOAD.isoformat()},
+        ),
+        _file('foo-99.0-py3-none-any.whl', host='public.example.com'),
+    ]
+
+    def _finders(self, session, indexes=None):
+        index_cache = IndexCache()
+        return [
+            SeriesPackageFinder(
+                session=session,
+                index_urls=indexes or [self.PRIVATE, self.PUBLIC],
+                target_python=TargetPython(py_ver=py_ver),
+                index_cache=index_cache,
+            )
+            for py_ver in ((3, 12), (3, 13))
+        ]
+
+    def _filenames(self, finder):
+        return [p.link.filename for p in finder.find_all('Foo')]
+
+    def test_first_index_wins(self):
+        """A later index isn't used, or fetched, even with a newer version."""
+        session = _json_index(
+            {
+                self.PRIVATE_PAGE: [_file('foo-1.0-py3-none-any.whl')],
+                self.PUBLIC_PAGE: self.PUBLIC_FILES,
+            }
+        )
+        for finder in self._finders(session):
+            self.assertEqual(
+                ['foo-1.0-py3-none-any.whl'], self._filenames(finder)
+            )
+            # Dated by the index that has the package, which has no dates
+            self.assertIsNone(finder.first_upload('foo', Version('1.0')))
+            self.assertEqual([self.PRIVATE], finder.undated_indexes('foo'))
+        self.assertEqual([self.PRIVATE_PAGE], session.requested)
+
+    def test_unusable_files_still_win(self):
+        """Files the target can't use, or for another package, count."""
+        for files in (
+            [_file('foo-1.0-cp27-cp27m-win32.whl')],
+            [_file('foo-1.0-py3-none-any.whl', yanked=True)],
+            [_file('foo-1.0.tar.gz', **{'requires-python': '<3'})],
+            [_file('bar-1.0-py3-none-any.whl')],
+        ):
+            session = _json_index(
+                {self.PRIVATE_PAGE: files, self.PUBLIC_PAGE: self.PUBLIC_FILES}
+            )
+            for finder in self._finders(session):
+                self.assertNotIn(
+                    'foo-99.0-py3-none-any.whl', self._filenames(finder)
+                )
+            self.assertEqual([self.PRIVATE_PAGE], session.requested)
+
+    def _falls_through(self, session):
+        for finder in self._finders(session):
+            self.assertEqual(
+                ['foo-99.0-py3-none-any.whl', 'foo-1.0-py3-none-any.whl'],
+                self._filenames(finder),
+            )
+            self.assertEqual(
+                self.UPLOAD, finder.first_upload('foo', Version('1.0'))
+            )
+        # Each page fetched once for both targets
+        self.assertEqual(
+            [self.PRIVATE_PAGE, self.PUBLIC_PAGE], session.requested
+        )
+
+    def test_missing_falls_through(self):
+        """A 404 moves on to the next index, without a warning."""
+        session = _json_index({self.PUBLIC_PAGE: self.PUBLIC_FILES})
+        session.responses[self.PRIVATE_PAGE] = httpx2.Response(404)
+        with self.assertNoLogs('unearth', level='WARNING'):
+            self._falls_through(session)
+
+    def test_empty_falls_through(self):
+        """A page without files moves on to the next index."""
+        session = _json_index(
+            {self.PRIVATE_PAGE: [], self.PUBLIC_PAGE: self.PUBLIC_FILES}
+        )
+        self._falls_through(session)
+
+    def test_empty_html_falls_through(self):
+        """So does an empty page from the HTML API."""
+        session = _json_index({self.PUBLIC_PAGE: self.PUBLIC_FILES})
+        session.responses[self.PRIVATE_PAGE] = httpx2.Response(
+            200,
+            headers={'Content-Type': 'text/html; charset=utf-8'},
+            text='<html><body></body></html>',
+        )
+        self._falls_through(session)
+
+    def test_no_index_has_package(self):
+        session = _json_index({})
+        session.responses[self.PRIVATE_PAGE] = httpx2.Response(404)
+        for finder in self._finders(session):
+            self.assertEqual([], self._filenames(finder))
+        self.assertEqual(
+            [self.PRIVATE_PAGE, self.PUBLIC_PAGE], session.requested
+        )
+
+    def test_failure_stops(self):
+        """A page that can't be fetched doesn't move on to the next index.
+
+        It isn't kept, so the next target tries it again.
+        """
+        for response in (
+            httpx2.Response(500),
+            httpx2.Response(401),
+            httpx2.Response(403),
+            httpx2.Response(
+                200, headers={'Content-Type': 'text/plain'}, text='foo'
+            ),
+            httpx2.Response(
+                301, headers={'Location': 'https://elsewhere.example.com/'}
+            ),
+        ):
+            session = _json_index({self.PUBLIC_PAGE: self.PUBLIC_FILES})
+            session.responses[self.PRIVATE_PAGE] = response
+            with self.assertLogs('unearth.collector', level='WARNING') as logs:
+                for finder in self._finders(session):
+                    self.assertEqual([], self._filenames(finder))
+            self.assertEqual(2, len(logs.output), response)
+            self.assertIn(
+                f'Failed to collect links from {self.PRIVATE_PAGE}',
+                logs.output[0],
+            )
+            self.assertEqual(
+                [self.PRIVATE_PAGE, self.PRIVATE_PAGE], session.requested
+            )
+
+    def test_insecure_origin_stops(self):
+        """An index unearth won't fetch doesn't move on to the next one."""
+        session = _json_index({self.PUBLIC_PAGE: self.PUBLIC_FILES})
+        for finder in self._finders(
+            session, ['http://private.example.com/simple/', self.PUBLIC]
+        ):
+            self.assertEqual([], self._filenames(finder))
+        self.assertEqual([], session.requested)
+
+    def test_single_index(self):
+        """With one index its files are used as they always were."""
+        session = _json_index({self.PUBLIC_PAGE: self.PUBLIC_FILES})
+        for finder in self._finders(session, [self.PUBLIC]):
+            self.assertEqual(
+                ['foo-99.0-py3-none-any.whl', 'foo-1.0-py3-none-any.whl'],
+                self._filenames(finder),
+            )
+        self.assertEqual([self.PUBLIC_PAGE], session.requested)
+
+    def test_missing_logged_redacted(self):
+        page = 'https://user:s3cret@private.example.com/simple/foo/'
+        session = _json_index({})
+        session.responses[page] = httpx2.Response(404)
+        index_cache = IndexCache()
+        with self.assertLogs('proviso.series', level='DEBUG') as logs:
+            self.assertIsNone(index_cache.links(session, Link(page), 'foo'))
+        self.assertEqual([page], session.requested)
+        self.assertEqual(
+            [
+                'DEBUG:proviso.series:no page for foo on '
+                'https://***@private.example.com/simple/foo/'
+            ],
+            logs.output,
+        )

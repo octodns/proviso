@@ -1,6 +1,6 @@
 # Developer Agent Guide for proviso
 
-This repository contains the `proviso` utility, a requirements.txt dependency resolution and pinning tool. It extracts dependencies from a project's `setup.py` or `pyproject.toml`, recursively resolves their transitive dependencies using PyPI, and compiles a single, version-pinned `requirements.txt` file containing environment markers that works across multiple Python versions.
+This repository contains the `proviso` utility, a requirements.txt dependency resolution and pinning tool. It extracts dependencies from a project's `setup.py` or `pyproject.toml`, recursively resolves their transitive dependencies using PyPI or other package indexes, and compiles a single, version-pinned `requirements.txt` file containing environment markers that works across multiple Python versions.
 
 > [!IMPORTANT]
 > **Core Workflow and Guidelines**
@@ -25,7 +25,7 @@ This repository contains the `proviso` utility, a requirements.txt dependency re
 
 1. **Extraction**: `proviso` extracts direct package dependencies and optional extras from `setup.py` or `pyproject.toml` using build APIs.
 2. **Dynamic Active Python Lifecycle Resolution**: If no Python versions are specified, `proviso` contacts `https://endoflife.date/api/python.json` to look up currently supported Python cycles.
-3. **Multi-Version Resolution**: For each active Python version, the dependencies are resolved recursively against the PyPI JSON API.
+3. **Multi-Version Resolution**: For each active Python version, the dependencies are resolved recursively against the package indexes' simple API, PyPI by default. With `--extra-index-url`, each package comes from the first index that lists any files for it, see `SeriesPackageFinder.find_all`.
 4. **Environment Markers Generation**: Pinned package versions are combined and written with appropriate PEP 508 environment markers (e.g. `package==1.0.0; python_version=='3.10'`) when different versions are resolved across Python versions.
 5. **Dependency Cooldown**: Supports a `--cooldown-days` constraint that excludes packages published newer than the cooldown window.
 
