@@ -116,7 +116,8 @@ proviso --index-url https://mirror.example.com/simple/ \
 The `PROVISO_INDEX_URL` and `PROVISO_EXTRA_INDEX_URL` environment variables do
 the same. `PROVISO_EXTRA_INDEX_URL` takes a list of URLs separated by
 whitespace. Each option on the command line overrides its own environment
-variable.
+variable. An empty `--extra-index-url ''` is ignored, so it overrides
+`PROVISO_EXTRA_INDEX_URL` with no extra indexes.
 
 proviso searches the extra indexes in the order given, then the
 `--index-url` index. Each package comes from the first index that lists any
@@ -126,15 +127,20 @@ target Python. An index that doesn't have the package, because it returns a
 that package, so a private package can't be replaced by a public package with
 the same name and a higher version (dependency confusion). An index that fails
 for another reason, such as a 401 or a 500, isn't skipped: the package has no
-files and proviso fails to resolve it.
+files and proviso fails to resolve it. Some private registries return a 404
+rather than a 401 or 403 when credentials are missing or expired, so proviso
+moves on to the next index. If a private package resolves from a public index,
+check the credentials.
 
 Index URLs must use HTTPS. Plain HTTP is only accepted for `localhost`,
 `127.0.0.0/8`, and `::1`.
 
 To authenticate, put the credentials in the URL, such as
-`https://user:token@private.example.com/simple/`, or in `~/.netrc`. Prefer the
-environment variables to the command line for a URL with a token, so the token
-doesn't show up in your shell history or process list:
+`https://user:token@private.example.com/simple/`, or in `~/.netrc`. Any `/`,
+`?`, `#`, `@`, or whitespace in the credentials must be percent-encoded, such as
+`/` as `%2F`. Prefer the environment variables to the command line for a URL
+with a token, so the token doesn't show up in your shell history or process
+list. In this example `TOKEN` must already be percent-encoded:
 
 ```bash
 export PROVISO_EXTRA_INDEX_URL=https://__token__:${TOKEN}@private.example.com/simple/

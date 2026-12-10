@@ -1735,11 +1735,6 @@ class TestIndexUrlsSetting(TestCase):
             'http://localhost.example.com/simple/',
             'file:///srv/simple/',
             'ftp://example.com/simple/',
-            'example.com/simple/',
-            '/srv/simple/',
-            'https:///simple/',
-            'https://[::1/simple/',
-            '',
         ):
             output = self.error(url)
             self.assertIn(
@@ -1747,6 +1742,63 @@ class TestIndexUrlsSetting(TestCase):
                 'use https, or http only for localhost',
                 output,
             )
+
+    def test_malformed_urls(self):
+        """A URL without a host, or with a bad port, is an error."""
+        for url in (
+            'https:///simple/',
+            'https://[::1/simple/',
+            'https://host:99999/simple/',
+            'https://host:abc/simple/',
+            'https://host:-1/simple/',
+            # urlsplit and httpx2 don't agree on the host
+            'https://ho^st/simple/',
+        ):
+            output = self.error(url)
+            self.assertIn(
+                f'Invalid package index URL {url} from --index-url: it '
+                "isn't a valid URL, check its host and port",
+                output,
+            )
+
+    def test_not_urls(self):
+        """A value without a scheme is an error that doesn't show it."""
+        for url in ('example.com/simple/', '/srv/simple/', '', ' '):
+            self.assertEqual(
+                "ERROR:proviso:Invalid package index URL: --index-url isn't "
+                'a URL',
+                self.error(url),
+            )
+        self.assertEqual(
+            "ERROR:proviso:Invalid package index URL: PROVISO_INDEX_URL isn't "
+            'a URL',
+            self.error(environ={'PROVISO_INDEX_URL': 'example.com'}),
+        )
+        self.assertEqual(
+            'ERROR:proviso:Invalid package index URL: entry 2 of '
+            "--extra-index-url isn't a URL",
+            self.error(extra_index_urls=[self.PRIVATE, 's3cret']),
+        )
+
+    def test_not_url_split_from_environment(self):
+        """A URL split on whitespace in PROVISO_EXTRA_INDEX_URL shows none
+        of its pieces."""
+        output = self.error(
+            environ={
+                'PROVISO_EXTRA_INDEX_URL': (
+                    'https://u:aaa SECRETMID ccc@private.example.com/simple/'
+                )
+            }
+        )
+        self.assertEqual(
+            'ERROR:proviso:Invalid package index URL: entry 2 of '
+            "PROVISO_EXTRA_INDEX_URL isn't a URL, PROVISO_EXTRA_INDEX_URL is "
+            'split on whitespace, so percent-encode any whitespace in a URL '
+            'as %20',
+            output,
+        )
+        for secret in ('aaa', 'SECRETMID', 'ccc'):
+            self.assertNotIn(secret, output)
 
     def test_invalid_url_sources(self):
         """The error names the option or environment variable."""
@@ -1764,15 +1816,17 @@ class TestIndexUrlsSetting(TestCase):
         )
 
     def test_invalid_url_redacted(self):
-        """The error doesn't show the URL's credentials."""
+        """The error shows only the scheme and what follows the last @."""
         for url, shown in (
             (
                 'http://user:s3cret@example.com/simple/',
                 'http://***@example.com/simple/',
             ),
-            # Without a scheme redact_urls doesn't see a URL
-            ('user:s3cret@example.com/simple/', '***@example.com/simple/'),
-            ('s3cret@example.com', '***@example.com'),
+            (
+                'https://user:s3cret@host:abc/simple/',
+                'https://***@host:abc/simple/',
+            ),
+            ('ftp://s3cret@example.com', 'ftp://***@example.com'),
         ):
             output = self.error(extra_index_urls=[url])
             self.assertNotIn('s3cret', output)
@@ -1783,14 +1837,89 @@ class TestIndexUrlsSetting(TestCase):
         for url in (
             'https://user:to ken@private.example.com/simple/',
             'https://user:to\tken@private.example.com/simple/',
+            # redact_urls would only redact up to the first @
+            'https://u:p@x y:s3cret@private.example.com/simple/',
         ):
             output = self.error(index_url=url)
-            self.assertNotIn('ken', output)
-            self.assertIn(
-                'Invalid package index URL ***@private.example.com/simple/ '
-                'from --index-url: it must not contain whitespace',
+            for secret in ('ken', 's3cret', 'x y'):
+                self.assertNotIn(secret, output)
+            self.assertEqual(
+                'ERROR:proviso:Invalid package index URL '
+                'https://***@private.example.com/simple/ from --index-url: it '
+                'must not contain whitespace, percent-encode it as %20',
                 output,
             )
+
+    def test_unencoded_credentials_rejected(self):
+        """Credentials with an unencoded /, ? or # are an error, and never
+        logged."""
+        for url in (
+            'https://__token__:abc/defSECRET@private.example.com/simple/',
+            'https://__token__:123/456SECRET@private.example.com/simple/',
+            'https://__token__:abc?defSECRET@private.example.com/simple/',
+            'https://__token__:123?456SECRET@private.example.com/simple/',
+            'https://__token__:abc#defSECRET@private.example.com/simple/',
+            'https://__token__:123#456SECRET@private.example.com/simple/',
+            'https://SE/CRET@private.example.com/simple/',
+            'https://SE?CRET@private.example.com/simple/',
+            'https://SE#CRET@private.example.com/simple/',
+        ):
+            with (
+                self.assertLogs(level='DEBUG') as logs,
+                self.assertRaises(SystemExit),
+            ):
+                self.setting(extra_index_urls=[url])
+            self.assertEqual(
+                [
+                    'ERROR:proviso:Invalid package index URL '
+                    'https://***@private.example.com/simple/ from '
+                    '--extra-index-url: it has an @ after the host, '
+                    'percent-encode any /, ?, # and @ in its credentials, '
+                    'e.g. / as %2F'
+                ],
+                logs.output,
+            )
+            for secret in ('SECRET', 'SE', 'CRET', 'abc', '123', '456'):
+                self.assertNotIn(secret, logs.output[0])
+
+    def test_encoded_credentials(self):
+        """Credentials with percent-encoded characters are fine."""
+        url = 'https://u%40x:a%2Fb%40c%20d%3F%23@private.example.com/simple/'
+        with self.assertLogs(level='DEBUG') as logs:
+            self.assertEqual([url, PYPI], self.setting(extra_index_urls=[url]))
+        self.assertEqual(
+            [
+                'INFO:proviso:Package indexes, in search order: '
+                f'https://***@private.example.com/simple/, {PYPI}'
+            ],
+            logs.output,
+        )
+        # Including a host that's only the same once IDNA encoded
+        for url in (
+            'https://xn--bcher-kva.example/simple/',
+            'https://Bücher.example/simple/',
+        ):
+            self.assertEqual([url], self.setting(url))
+
+    def test_empty_extra_index_url_ignored(self):
+        """An empty --extra-index-url is ignored, and overrides
+        PROVISO_EXTRA_INDEX_URL."""
+        self.assertEqual(
+            [PYPI],
+            self.setting(
+                extra_index_urls=[''],
+                environ={'PROVISO_EXTRA_INDEX_URL': self.PRIVATE},
+            ),
+        )
+        self.assertEqual(
+            [self.OTHER, PYPI],
+            self.setting(extra_index_urls=['', self.OTHER, '']),
+        )
+        # Positions still count it
+        self.assertIn(
+            'entry 3 of --extra-index-url',
+            self.error(extra_index_urls=['', self.OTHER, 'nope']),
+        )
 
     def test_logs_indexes_redacted(self):
         """The indexes are logged at INFO in search order, redacted."""
