@@ -25,7 +25,7 @@ from .builder import (
     wheel_metadata,
 )
 from .series import IndexCache, PythonSeries, SeriesPackageFinder
-from .utils import CachingClient
+from .utils import CachingClient, redact_urls
 
 log = getLogger('proviso.resolver')
 
@@ -773,8 +773,12 @@ class PyPIProvider(AbstractProvider):
                     link, location, download_dir=Path(tmpdir) / 'download'
                 )
             except Exception as e:
+                # e.g. an httpx2 error, whose text can include the URL
                 raise MetadataUnavailableError(
-                    name, version, f'downloading {link.redacted} failed: {e}'
+                    name,
+                    version,
+                    f'downloading {link.redacted} failed: '
+                    f'{redact_urls(str(e))}',
                 ) from e
 
             try:
@@ -959,7 +963,10 @@ class Resolver:
         if session is None:
             session = CachingClient()
         self._session = session
-        self._session.auth = MultiDomainBasicAuth(index_urls=index_urls)
+        # Never prompt for credentials, a 401 is an error like any other
+        self._session.auth = MultiDomainBasicAuth(
+            prompting=False, index_urls=index_urls
+        )
         # Shared by every provider this resolver creates, see PyPIProvider
         self._file_requires_dist_cache = {}
         self._index_requires_dist_cache = {}

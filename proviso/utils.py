@@ -2,14 +2,18 @@
 #
 #
 
+import re
 import sqlite3
 import sys
-from logging import getLogger
+import uuid
+from dataclasses import replace
+from logging import Filter, getLogger
 from os import getenv
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx2
-from hishel import SqliteStorage
+from hishel import Entry, Headers, SqliteStorage
 from hishel.httpx2 import CacheTransport
 from unearth.fetchers import DEFAULT_SECURE_ORIGINS
 
@@ -35,6 +39,50 @@ CACHE_DB_FILENAME = 'http-cache.db'
 # whether one is fresh: an expired entry is a cache miss, and a kept one is
 # still revalidated once its max-age has passed.
 PERSISTENT_CACHE_TTI = 30 * 24 * 60 * 60
+
+# Request headers that carry credentials, lowercase as hishel keeps them
+CREDENTIAL_HEADERS = ('authorization', 'proxy-authorization')
+
+# A URL's scheme and authority, which is where any userinfo is
+URL_AUTHORITY = re.compile(r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^/?#\s]*)')
+
+
+def redact_urls(text):
+    """Return text with the userinfo of every URL in it replaced by ***.
+
+    That's how unearth's Link.redacted shows a URL with credentials,
+    ``https://***@host/path``. Text without such a URL is returned unchanged.
+    """
+
+    def redact(match):
+        scheme, authority = match.groups()
+        _, at, host = authority.rpartition('@')
+        if not at:
+            return match.group(0)
+        return f'{scheme}***@{host}'
+
+    return URL_AUTHORITY.sub(redact, text)
+
+
+class RedactingFilter(Filter):
+    """Logging filter that redacts credentials in URLs, see redact_urls.
+
+    Added to a handler it covers every record the handler emits, including
+    those of other libraries, e.g. unearth logs index URLs with their
+    credentials at DEBUG.
+    """
+
+    def filter(self, record):
+        try:
+            message = record.getMessage()
+        except Exception:
+            # left for the handler to report as the logging error it is
+            return True
+        redacted = redact_urls(message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = None
+        return True
 
 
 def default_cache_db_path():
@@ -113,6 +161,40 @@ def _open_cache_db(cache_db_path):
     _drop_hishel_v1_cache(cache_db_path)
 
 
+class CredentialFreeSqliteStorage(SqliteStorage):
+    """SqliteStorage that never writes credentials to the database.
+
+    hishel stores each entry's request method, URL and headers with the
+    response, see hishel's pack(), so it would store the Authorization header
+    an index's credentials add. The stored request is only used to match
+    later ones: its URL has to be the same, and so do the request headers the
+    response's Vary names. So credential headers are dropped here, before the
+    entry is created, which leaves the request that's sent and the cache key
+    alone. A response isn't stored at all when dropping them would change
+    what it matches, because it varies on one, or when its URL has userinfo.
+    """
+
+    def create_entry(self, request, response, key, **kwargs):
+        dropped = [h for h in CREDENTIAL_HEADERS if h in request.headers]
+        vary = response.headers.get('vary') or ''
+        varies_on = {v.strip().lower() for v in vary.split(',')}
+        if '@' in urlsplit(request.url).netloc or varies_on.intersection(
+            dropped
+        ):
+            # served uncached, as the base class does when it can't store
+            return Entry(id=uuid.uuid4(), request=request, response=response)
+        if dropped:
+            headers = Headers(
+                {
+                    name: request.headers.get_list(name)
+                    for name in request.headers
+                    if name not in CREDENTIAL_HEADERS
+                }
+            )
+            request = replace(request, headers=headers)
+        return super().create_entry(request, response, key, **kwargs)
+
+
 class CachingClient(httpx2.Client):
     """httpx2.Client wrapper that implements the Fetcher protocol for unearth with caching."""
 
@@ -145,12 +227,12 @@ class CachingClient(httpx2.Client):
                 )
             else:
                 log.debug('HTTP cache: %s', cache_db_path)
-                storage = SqliteStorage(
+                storage = CredentialFreeSqliteStorage(
                     database_path=cache_db_path,
                     default_tti=PERSISTENT_CACHE_TTI,
                 )
         if storage is None:
-            storage = SqliteStorage(
+            storage = CredentialFreeSqliteStorage(
                 connection=sqlite3.connect(
                     ':memory:', check_same_thread=False, isolation_level=None
                 )

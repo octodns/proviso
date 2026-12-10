@@ -1144,7 +1144,7 @@ class TestResolver(TestCase):
                 )
                 mock_client.assert_called_once()
                 mock_auth.assert_called_once_with(
-                    index_urls=['https://pypi.org/simple/']
+                    prompting=False, index_urls=['https://pypi.org/simple/']
                 )
 
     def test_init_custom_index_urls(self):
@@ -1156,7 +1156,58 @@ class TestResolver(TestCase):
                 resolver = Resolver(index_urls=custom_urls)
 
                 self.assertEqual(custom_urls, resolver.index_urls)
-                mock_auth.assert_called_once_with(index_urls=custom_urls)
+                mock_auth.assert_called_once_with(
+                    prompting=False, index_urls=custom_urls
+                )
+
+    def test_unauthorized_does_not_prompt(self):
+        """A 401 is returned as is, never prompting for credentials."""
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx2.Response(401, request=request)
+
+        session = httpx2.Client(transport=httpx2.MockTransport(handler))
+        resolver = Resolver(
+            index_urls=['https://private.example/simple/'], session=session
+        )
+        with (
+            patch('builtins.input', side_effect=AssertionError('input')),
+            patch('getpass.getpass', side_effect=AssertionError('getpass')),
+            # there's no keyring here, whatever the machine has
+            patch('unearth.auth.get_keyring_auth', return_value=None),
+        ):
+            response = resolver._session.get(
+                'https://private.example/simple/foo/'
+            )
+        self.assertEqual(401, response.status_code)
+        self.assertEqual(1, len(requests))
+        with self.assertRaises(httpx2.HTTPStatusError):
+            response.raise_for_status()
+
+    def test_index_credentials_are_sent(self):
+        """An index URL's credentials go in a header, not the URL."""
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx2.Response(200, request=request)
+
+        session = httpx2.Client(transport=httpx2.MockTransport(handler))
+        resolver = Resolver(
+            index_urls=['https://user:token@private.example/simple/'],
+            session=session,
+        )
+        resolver._session.get('https://private.example/simple/foo/')
+        self.assertEqual(
+            'https://private.example/simple/foo/', str(requests[0].url)
+        )
+        self.assertEqual(
+            # base64 of user:token
+            'Basic dXNlcjp0b2tlbg==',
+            requests[0].headers['Authorization'],
+        )
 
     def test_init_creates_caching_session(self):
         """Test that Resolver creates a CachingClient session."""
@@ -2493,6 +2544,31 @@ Requires-Dist: pytest; extra == "test"
         self.assertIn('foo==1.0', message)
         self.assertIn('Download failed: 404', message)
         self.mock_build.assert_not_called()
+
+    def test_download_failure_redacts_credentials(self):
+        """An error whose text has a URL with credentials is redacted."""
+        provider = self._provider()
+        candidate = self._candidate(self.dir / 'foo-1.0.tar.gz')
+        request = httpx2.Request(
+            'GET', 'https://user:token@private.example/foo-1.0.tar.gz'
+        )
+        error = httpx2.HTTPStatusError(
+            "Client error '404 Not Found' for url "
+            "'https://user:token@private.example/foo-1.0.tar.gz'",
+            request=request,
+            response=httpx2.Response(404, request=request),
+        )
+        with patch.object(
+            provider.finder, 'download_and_unpack', side_effect=error
+        ):
+            with self.assertRaises(MetadataUnavailableError) as ctx:
+                provider.get_dependencies(candidate)
+        message = str(ctx.exception)
+        self.assertNotIn('token', message)
+        self.assertNotIn('user:', message)
+        self.assertIn(
+            "for url 'https://***@private.example/foo-1.0.tar.gz'", message
+        )
 
     def test_second_call_does_not_download_or_build_again(self):
         path = self._sdist()
