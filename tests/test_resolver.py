@@ -1,7 +1,9 @@
 import math
 import tarfile
+from base64 import b64encode
 from collections import Counter, namedtuple
 from datetime import datetime, timedelta, timezone
+from inspect import Parameter, signature
 from io import BytesIO
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -18,6 +20,7 @@ from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 from resolvelib import ResolutionImpossible
 from unearth import Link, PackageFinder
+from unearth.auth import MultiDomainBasicAuth
 from unearth.errors import UnpackError
 from unearth.fetchers import DEFAULT_SECURE_ORIGINS
 
@@ -28,6 +31,7 @@ from proviso.resolver import (
     BasePin,
     Candidate,
     ConflictReporter,
+    IndexAuth,
     MetadataUnavailableError,
     PyPIProvider,
     Resolver,
@@ -1137,7 +1141,7 @@ class TestResolver(TestCase):
     def test_init_default_index_urls(self):
         """Test Resolver initialization with default index URLs."""
         with patch('proviso.resolver.CachingClient') as mock_client:
-            with patch('proviso.resolver.MultiDomainBasicAuth') as mock_auth:
+            with patch('proviso.resolver.IndexAuth') as mock_auth:
                 resolver = Resolver()
 
                 self.assertEqual(
@@ -1145,7 +1149,7 @@ class TestResolver(TestCase):
                 )
                 mock_client.assert_called_once()
                 mock_auth.assert_called_once_with(
-                    prompting=False, index_urls=['https://pypi.org/simple/']
+                    index_urls=['https://pypi.org/simple/'], keyring=False
                 )
 
     def test_init_custom_index_urls(self):
@@ -1153,25 +1157,25 @@ class TestResolver(TestCase):
         custom_urls = ['https://custom.pypi.org/simple/']
 
         with patch('proviso.resolver.CachingClient'):
-            with patch('proviso.resolver.MultiDomainBasicAuth') as mock_auth:
+            with patch('proviso.resolver.IndexAuth') as mock_auth:
                 resolver = Resolver(index_urls=custom_urls)
 
                 self.assertEqual(custom_urls, resolver.index_urls)
                 mock_auth.assert_called_once_with(
-                    prompting=False, index_urls=custom_urls
+                    index_urls=custom_urls, keyring=False
                 )
 
     def test_init_normalizes_index_urls(self):
         """Index URLs are normalized, so a space in credentials is encoded."""
         with patch('proviso.resolver.CachingClient'):
-            with patch('proviso.resolver.MultiDomainBasicAuth') as mock_auth:
+            with patch('proviso.resolver.IndexAuth') as mock_auth:
                 resolver = Resolver(
                     index_urls=['https://user:to ken@private.example/simple/']
                 )
 
         expected = ['https://user:to%20ken@private.example/simple/']
         self.assertEqual(expected, resolver.index_urls)
-        mock_auth.assert_called_once_with(prompting=False, index_urls=expected)
+        mock_auth.assert_called_once_with(index_urls=expected, keyring=False)
         # so it's redacted wherever it's logged
         self.assertEqual(
             'https://***@private.example/simple/',
@@ -1230,7 +1234,7 @@ class TestResolver(TestCase):
     def test_init_creates_caching_session(self):
         """Test that Resolver creates a CachingClient session."""
         with patch('proviso.resolver.CachingClient') as mock_client_class:
-            with patch('proviso.resolver.MultiDomainBasicAuth'):
+            with patch('proviso.resolver.IndexAuth'):
                 mock_client_instance = MagicMock()
                 mock_client_class.return_value = mock_client_instance
 
@@ -1240,7 +1244,7 @@ class TestResolver(TestCase):
 
     def test_init_with_provided_session(self):
         """Test that Resolver uses provided session."""
-        with patch('proviso.resolver.MultiDomainBasicAuth'):
+        with patch('proviso.resolver.IndexAuth'):
             mock_session = MagicMock()
             resolver = Resolver(session=mock_session)
 
@@ -1249,7 +1253,7 @@ class TestResolver(TestCase):
     def test_resolve_returns_dict(self):
         """Test that resolve returns a dictionary."""
         with patch('proviso.resolver.CachingClient'):
-            with patch('proviso.resolver.MultiDomainBasicAuth'):
+            with patch('proviso.resolver.IndexAuth'):
                 resolver = Resolver()
 
                 # Mock the resolution process
@@ -1283,7 +1287,7 @@ class TestResolver(TestCase):
     def test_resolve_with_python_version(self):
         """Test resolve with specific Python version."""
         with patch('proviso.resolver.CachingClient'):
-            with patch('proviso.resolver.MultiDomainBasicAuth'):
+            with patch('proviso.resolver.IndexAuth'):
                 resolver = Resolver()
 
                 mock_result = MagicMock()
@@ -1310,7 +1314,7 @@ class TestResolver(TestCase):
     def test_resolve_with_exclude_newer_than(self):
         """Test resolve with exclude_newer_than parameter."""
         with patch('proviso.resolver.CachingClient'):
-            with patch('proviso.resolver.MultiDomainBasicAuth'):
+            with patch('proviso.resolver.IndexAuth'):
                 resolver = Resolver()
 
                 mock_result = MagicMock()
@@ -1341,6 +1345,138 @@ class TestResolver(TestCase):
                             exclude_newer_than,
                             call_kwargs['exclude_newer_than'],
                         )
+
+
+class TestKeyring(TestCase):
+    URL = 'https://private.example/simple/foo/'
+    INDEX = 'https://private.example/simple/'
+
+    def basic(self, username, password):
+        return 'Basic ' + b64encode(f'{username}:{password}'.encode()).decode()
+
+    def get(self, index_url, keyring=None, netrc=None):
+        """Return the final response, requests sent and keyring calls.
+
+        The server accepts only the keyring credentials and answers 401 to
+        anything else.
+        """
+        requests = []
+        calls = []
+
+        def handler(request):
+            # the auth flow changes the request in place, so keep the header
+            requests.append(request.headers.get('authorization'))
+            ok = request.headers.get('authorization') in (
+                self.basic('kruser', 'krpass'),
+                self.basic('netrcuser', 'netrcpass'),
+                self.basic('user', 'token'),
+            )
+            return httpx2.Response(200 if ok else 401, request=request)
+
+        def get_keyring_auth(url, username):
+            calls.append((url, username))
+            return ('kruser', 'krpass')
+
+        session = httpx2.Client(transport=httpx2.MockTransport(handler))
+        kwargs = {} if keyring is None else {'keyring': keyring}
+        resolver = Resolver(index_urls=[index_url], session=session, **kwargs)
+        with (
+            patch(
+                'unearth.auth.get_keyring_auth', side_effect=get_keyring_auth
+            ),
+            patch('unearth.auth.get_netrc_auth', return_value=netrc),
+        ):
+            response = resolver._session.get(self.URL)
+        return response, requests, calls
+
+    def test_off_by_default(self):
+        """A 401 never consults keyring, and isn't retried, by default."""
+        for kwargs in ({}, {'keyring': False}):
+            response, requests, calls = self.get(self.INDEX, **kwargs)
+            self.assertEqual(401, response.status_code)
+            self.assertEqual(1, len(requests))
+            self.assertIsNone(requests[0])
+            self.assertEqual([], calls)
+
+    def test_off_still_uses_url_credentials(self):
+        """Credentials in an index URL work with keyring off."""
+        response, requests, calls = self.get(
+            'https://user:token@private.example/simple/', keyring=False
+        )
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(1, len(requests))
+        self.assertEqual([], calls)
+
+    def test_off_still_uses_netrc(self):
+        """netrc credentials work with keyring off."""
+        response, requests, calls = self.get(
+            self.INDEX, keyring=False, netrc=('netrcuser', 'netrcpass')
+        )
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(1, len(requests))
+        self.assertEqual([], calls)
+
+    def test_off_wrong_credentials_not_retried_with_keyring(self):
+        """Rejected URL credentials aren't replaced from keyring when off."""
+        response, requests, calls = self.get(
+            'https://user:wrong@private.example/simple/', keyring=False
+        )
+        self.assertEqual(401, response.status_code)
+        # unearth's own retry with the index credentials, never keyring's
+        wrong = self.basic('user', 'wrong')
+        self.assertEqual([wrong, wrong], requests)
+        self.assertEqual([], calls)
+
+    def test_on(self):
+        """With keyring on a 401 is retried with its credentials."""
+        response, requests, calls = self.get(self.INDEX, keyring=True)
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(2, len(requests))
+        self.assertIsNone(requests[0])
+        self.assertEqual(self.basic('kruser', 'krpass'), requests[1])
+        self.assertTrue(calls)
+
+    def test_on_never_prompts(self):
+        """Keyring on doesn't turn prompting on."""
+        with (
+            patch('builtins.input', side_effect=AssertionError('input')),
+            patch('getpass.getpass', side_effect=AssertionError('getpass')),
+        ):
+            response, requests, calls = self.get(self.INDEX, keyring=True)
+        self.assertEqual(200, response.status_code)
+
+    def test_requests_401_handler(self):
+        """The requests-style 401 path is covered too."""
+        auth = IndexAuth(index_urls=[self.INDEX])
+        with patch('unearth.auth.get_keyring_auth') as get:
+            self.assertEqual(
+                (None, None),
+                auth._get_new_credentials(
+                    self.URL, allow_netrc=False, allow_keyring=True
+                ),
+            )
+        get.assert_not_called()
+
+
+class TestUnearthPrivateSurface(TestCase):
+    def test_get_new_credentials_signature(self):
+        """Fail if unearth changes the method IndexAuth overrides."""
+        parameters = signature(
+            MultiDomainBasicAuth._get_new_credentials
+        ).parameters
+        self.assertEqual(
+            ['self', 'original_url', 'allow_netrc', 'allow_keyring'],
+            list(parameters),
+            "unearth's private MultiDomainBasicAuth._get_new_credentials "
+            'has changed. IndexAuth in proviso/resolver.py overrides it to '
+            'keep keyring off unless --keyring is given, so check that it '
+            'still covers every place unearth calls get_keyring_auth, '
+            'then update this test.',
+        )
+        self.assertEqual(
+            Parameter.KEYWORD_ONLY, parameters['allow_keyring'].kind
+        )
+        self.assertIs(False, parameters['allow_keyring'].default)
 
 
 class TestMaxRounds(TestCase):
@@ -1891,7 +2027,7 @@ class TestResolverUserRequested(TestCase):
     def test_user_requested_passed_to_provider(self):
         """Resolver.resolve builds a user_requested dict and passes it to PyPIProvider."""
         with patch('proviso.resolver.CachingClient'):
-            with patch('proviso.resolver.MultiDomainBasicAuth'):
+            with patch('proviso.resolver.IndexAuth'):
                 resolver = Resolver()
 
                 mock_result = MagicMock()
@@ -1987,7 +2123,7 @@ class TestRootRequirementMarkers(TestCase):
 
     def _resolve(self, **kwargs):
         with patch('proviso.resolver.CachingClient'):
-            with patch('proviso.resolver.MultiDomainBasicAuth'):
+            with patch('proviso.resolver.IndexAuth'):
                 resolver = Resolver()
         mock_result = MagicMock()
         mock_result.mapping = {}
@@ -2011,7 +2147,7 @@ class TestRootRequirementMarkers(TestCase):
 
     def test_resolve_all_filtered_out(self):
         with patch('proviso.resolver.CachingClient'):
-            with patch('proviso.resolver.MultiDomainBasicAuth'):
+            with patch('proviso.resolver.IndexAuth'):
                 resolver = Resolver()
         with patch('proviso.resolver.ResolveLibResolver') as rl:
             with patch('proviso.resolver.PyPIProvider'):
@@ -3181,7 +3317,7 @@ class TestSelfReferentialExtras(TestCase):
     def test_resolve_passes_project_name(self):
         metadata = Metadata.from_email(self.METADATA)
         with patch('proviso.resolver.CachingClient'):
-            with patch('proviso.resolver.MultiDomainBasicAuth'):
+            with patch('proviso.resolver.IndexAuth'):
                 resolver = Resolver()
         for kwargs, expected in (
             # A requirement with extras is passed after the ones without

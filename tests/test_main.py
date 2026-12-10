@@ -137,7 +137,7 @@ class TestFindRequirements(TestCase):
                 index_urls=index_urls,
             )
         mock_resolver_class.assert_called_once_with(
-            index_urls=index_urls, session=session
+            index_urls=index_urls, session=session, keyring=False
         )
 
     def test_default_index_urls(self):
@@ -146,7 +146,7 @@ class TestFindRequirements(TestCase):
             mock_resolver_class.return_value.resolve.return_value = {}
             find_requirements([Requirement('a')], ['3.12'])
         mock_resolver_class.assert_called_once_with(
-            index_urls=None, session=None
+            index_urls=None, session=None, keyring=False
         )
 
     def test_resolves_for_multiple_python_versions(self):
@@ -253,6 +253,18 @@ class TestFindRequirements(TestCase):
                 self.assertEqual(
                     expected,
                     mock_resolver.resolve.call_args.kwargs['build_sdists'],
+                )
+
+    def test_find_requirements_passes_keyring(self):
+        """keyring defaults to False and is passed to the resolver."""
+        requirements = [Requirement('requests>=2.0.0')]
+        for kwargs, expected in (({}, False), ({'keyring': True}, True)):
+            with patch('proviso.main.Resolver') as mock_resolver_class:
+                mock_resolver_class.return_value.resolve.return_value = {}
+                with patch('proviso.main.log'):
+                    find_requirements(requirements, ['3.9'], **kwargs)
+                self.assertEqual(
+                    expected, mock_resolver_class.call_args.kwargs['keyring']
                 )
 
     def test_find_requirements_metadata_unavailable(self):

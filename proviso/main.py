@@ -339,6 +339,7 @@ def find_requirements(
     build_sdists=False,
     project_name=None,
     index_urls=None,
+    keyring=False,
 ):
 
     if not requirements:
@@ -367,7 +368,7 @@ def find_requirements(
     log.info(f'Requirements: {", ".join(shown)}')
 
     # Create one resolver instance (shared session across all Python versions)
-    resolver = Resolver(index_urls=index_urls, session=session)
+    resolver = Resolver(index_urls=index_urls, session=session, keyring=keyring)
 
     # Collect versions: versions[package][version] = [python_versions]
     versions = defaultdict(lambda: defaultdict(list))
@@ -609,6 +610,12 @@ def main():  # pragma: no cover
         ' means no extra indexes. Each package comes from the first index that has any files for it.',
     )
     parser.add_argument(
+        '--keyring',
+        action='store_true',
+        default=False,
+        help='On a 401 from a package index, look up credentials with the keyring package or command, as pip does. Off by default because a keyring backend may prompt or block.',
+    )
+    parser.add_argument(
         '--cooldown-days',
         type=non_negative_int,
         default=7,
@@ -689,6 +696,7 @@ def main():  # pragma: no cover
             build_sdists=args.build_sdists,
             project_name=metadata.name,
             index_urls=index_urls,
+            keyring=args.keyring,
         )
 
         write_requirements_to_file(

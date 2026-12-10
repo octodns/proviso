@@ -148,9 +148,11 @@ proviso
 ```
 
 proviso never writes credentials to the HTTP cache, its log messages, or the
-requirements file. On a 401 it fails rather than prompting for them. If the
-Python `keyring` package or command is available, unearth may look up
-credentials there.
+requirements file. On a 401 it fails rather than prompting for them. It doesn't
+use keyring unless you give `--keyring`. Then, and only after a 401, it looks
+for credentials with the Python `keyring` package or the `keyring` command, for
+example for the keyring backends of Google Artifact Registry or Azure
+Artifacts. Off by default because a keyring backend may prompt or block.
 
 The dependency cooldown needs upload times, which an index that only serves the
 HTML "simple" API doesn't give. See the cooldown description under
@@ -255,8 +257,8 @@ that can't be used is an error.
 ```console
 usage: proviso [-h] [--directory DIRECTORY] [--extras EXTRAS] [--python-versions PYTHON_VERSIONS] [--filename FILENAME]
                [--level {DEBUG,ERROR,INFO,WARNING,debug,error,info,warning}] [--header HEADER] [--cache-db CACHE_DB |
-               --no-cache] [--index-url INDEX_URL] [--extra-index-url EXTRA_INDEX_URL] [--cooldown-days COOLDOWN_DAYS]
-               [--pre] [--build-sdists]
+               --no-cache] [--index-url INDEX_URL] [--extra-index-url EXTRA_INDEX_URL] [--keyring]
+               [--cooldown-days COOLDOWN_DAYS] [--pre] [--build-sdists]
 
 Extract project requirements, resolve dependencies, and manage requirements.txt
 
@@ -286,7 +288,10 @@ options:
   --extra-index-url EXTRA_INDEX_URL
                         URL of a package index to search before --index-url. Repeat for several, searched in the order
                         given. If not specified, checks the PROVISO_EXTRA_INDEX_URL environment variable, a whitespace-
-                        separated list. Each package comes from the first index that has any files for it.
+                        separated list. An empty value is ignored, so --extra-index-url means no extra indexes. Each
+                        package comes from the first index that has any files for it.
+  --keyring             On a 401 from a package index, look up credentials with the keyring package or command, as pip
+                        does. Off by default because a keyring backend may prompt or block.
   --cooldown-days COOLDOWN_DAYS
                         Exclude releases first uploaded within this many days (dependency cooldown). Files added later to
                         an older release are still used, and a version the project pins exactly with == or === is exempt.
