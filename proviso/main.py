@@ -148,10 +148,12 @@ def _index_url_problem(url):
     after_scheme = url[len(scheme) :]
     authority = URL_AUTHORITY_END.match(after_scheme).group(0)
     if '@' in after_scheme[len(authority) :]:
-        # Credentials with an unencoded /, ? or #, which end the authority
+        # Usually credentials with an unencoded /, ? or #, which end the
+        # authority, so they can't be told from the rest of the URL
         return (
-            'it has an @ after the host, percent-encode any /, ?, # and @ in '
-            'its credentials, e.g. / as %2F'
+            'it has an @ after the host, percent-encode an @ in its path or '
+            'query as %40, and any /, ?, # and @ in its credentials, e.g. / '
+            'as %2F'
         )
     try:
         parts = urlsplit(url)
@@ -606,8 +608,8 @@ def main():  # pragma: no cover
         '--extra-index-url',
         action='append',
         default=None,
-        help='URL of a package index to search before --index-url. Repeat for several, searched in the order given. If not specified, checks the PROVISO_EXTRA_INDEX_URL environment variable, a whitespace-separated list. An empty value is ignored, so --extra-index-url '
-        ' means no extra indexes. Each package comes from the first index that has any files for it.',
+        help='URL of a package index to search before --index-url. Repeat for several, searched in the order given. If not specified, checks the PROVISO_EXTRA_INDEX_URL environment variable, a whitespace-separated list. An empty value is ignored, so --extra-index-url "" '
+        'means no extra indexes. Each package comes from the first index that has any files for it.',
     )
     parser.add_argument(
         '--keyring',

@@ -288,7 +288,7 @@ options:
   --extra-index-url EXTRA_INDEX_URL
                         URL of a package index to search before --index-url. Repeat for several, searched in the order
                         given. If not specified, checks the PROVISO_EXTRA_INDEX_URL environment variable, a whitespace-
-                        separated list. An empty value is ignored, so --extra-index-url means no extra indexes. Each
+                        separated list. An empty value is ignored, so --extra-index-url "" means no extra indexes. Each
                         package comes from the first index that has any files for it.
   --keyring             On a 401 from a package index, look up credentials with the keyring package or command, as pip
                         does. Off by default because a keyring backend may prompt or block.

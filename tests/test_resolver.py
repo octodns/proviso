@@ -1354,7 +1354,13 @@ class TestKeyring(TestCase):
     def basic(self, username, password):
         return 'Basic ' + b64encode(f'{username}:{password}'.encode()).decode()
 
-    def get(self, index_url, keyring=None, netrc=None):
+    def get(
+        self,
+        index_url,
+        keyring=None,
+        netrc=None,
+        keyring_result=('kruser', 'krpass'),
+    ):
         """Return the final response, requests sent and keyring calls.
 
         The server accepts only the keyring credentials and answers 401 to
@@ -1375,7 +1381,7 @@ class TestKeyring(TestCase):
 
         def get_keyring_auth(url, username):
             calls.append((url, username))
-            return ('kruser', 'krpass')
+            return keyring_result
 
         session = httpx2.Client(transport=httpx2.MockTransport(handler))
         kwargs = {} if keyring is None else {'keyring': keyring}
@@ -1416,16 +1422,19 @@ class TestKeyring(TestCase):
         self.assertEqual(1, len(requests))
         self.assertEqual([], calls)
 
-    def test_off_wrong_credentials_not_retried_with_keyring(self):
-        """Rejected URL credentials aren't replaced from keyring when off."""
-        response, requests, calls = self.get(
-            'https://user:wrong@private.example/simple/', keyring=False
-        )
+    def test_username_only(self):
+        """A username without a password is completed from keyring only
+        when it's on."""
+        index = 'https://user@private.example/simple/'
+        response, requests, calls = self.get(index, keyring=False)
         self.assertEqual(401, response.status_code)
-        # unearth's own retry with the index credentials, never keyring's
-        wrong = self.basic('user', 'wrong')
-        self.assertEqual([wrong, wrong], requests)
         self.assertEqual([], calls)
+        self.assertNotIn(self.basic('kruser', 'krpass'), requests)
+
+        response, requests, calls = self.get(index, keyring=True)
+        self.assertEqual(200, response.status_code)
+        self.assertTrue(calls)
+        self.assertEqual(self.basic('kruser', 'krpass'), requests[-1])
 
     def test_on(self):
         """With keyring on a 401 is retried with its credentials."""
@@ -1437,16 +1446,21 @@ class TestKeyring(TestCase):
         self.assertTrue(calls)
 
     def test_on_never_prompts(self):
-        """Keyring on doesn't turn prompting on."""
+        """Keyring on without credentials there doesn't prompt."""
         with (
             patch('builtins.input', side_effect=AssertionError('input')),
             patch('getpass.getpass', side_effect=AssertionError('getpass')),
         ):
-            response, requests, calls = self.get(self.INDEX, keyring=True)
-        self.assertEqual(200, response.status_code)
+            response, requests, calls = self.get(
+                self.INDEX, keyring=True, keyring_result=None
+            )
+        self.assertEqual(401, response.status_code)
+        self.assertTrue(calls)
+        self.assertFalse(IndexAuth(keyring=True).prompting)
 
     def test_requests_401_handler(self):
-        """The requests-style 401 path is covered too."""
+        """_get_new_credentials ignores allow_keyring=True when it's off,
+        which is how both of unearth's 401 handlers ask for keyring."""
         auth = IndexAuth(index_urls=[self.INDEX])
         with patch('unearth.auth.get_keyring_auth') as get:
             self.assertEqual(

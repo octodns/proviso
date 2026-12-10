@@ -1903,8 +1903,8 @@ class TestIndexUrlsSetting(TestCase):
                     'ERROR:proviso:Invalid package index URL '
                     'https://***@private.example.com/simple/ from '
                     '--extra-index-url: it has an @ after the host, '
-                    'percent-encode any /, ?, # and @ in its credentials, '
-                    'e.g. / as %2F'
+                    'percent-encode an @ in its path or query as %40, and '
+                    'any /, ?, # and @ in its credentials, e.g. / as %2F'
                 ],
                 logs.output,
             )
