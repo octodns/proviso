@@ -1,13 +1,19 @@
 from argparse import ArgumentTypeError
 from datetime import datetime, timezone
+from io import StringIO
 from os.path import join
 from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import MagicMock, PropertyMock
+from unittest.mock import call as mock_call
+from unittest.mock import patch
 
 import httpx2
 from build import BuildBackendException
+from packaging.markers import default_environment
+from packaging.metadata import Metadata
 from packaging.requirements import Requirement
 from packaging.version import Version
 from resolvelib import (
@@ -19,14 +25,20 @@ from resolvelib import (
 from resolvelib import Resolver as ResolveLibResolver
 from resolvelib.structs import RequirementInformation
 
+from proviso.container import DEFAULT_IMAGE, ContainerError, ContainerTarget
+from proviso.environment import TargetEnvironment
 from proviso.main import (
     build_project_metadata,
     cache_db_setting,
+    container_targets,
     find_requirements,
     format_and_print_metadata,
+    image_template,
     index_urls_setting,
     non_negative_int,
     parse_and_validate_args,
+    parse_args,
+    resolve_and_write,
     write_requirements_to_file,
 )
 from proviso.resolver import (
@@ -2000,3 +2012,439 @@ class TestNonNegativeInt(TestCase):
         with self.assertRaises(ArgumentTypeError) as ctx:
             non_negative_int('abc')
         self.assertEqual("invalid int value: 'abc'", str(ctx.exception))
+
+
+def _target(version, release, requires_dist, tags, name='proj', **raw):
+    raw = dict(name=name, version='1.0', requires_dist=requires_dist, **raw)
+    metadata = Metadata.from_raw(raw, validate=False)
+    environment = TargetEnvironment(
+        dict(default_environment(), platform_machine=f'm{version}'), tags
+    )
+    return ContainerTarget(
+        version, f'python:{version}-slim', release, environment, metadata
+    )
+
+
+class TestParseArgs(TestCase):
+    def error(self, args):
+        stderr = StringIO()
+        with patch('sys.stderr', stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                parse_args(args)
+        self.assertEqual(2, ctx.exception.code)
+        return stderr.getvalue()
+
+    def test_defaults(self):
+        args = parse_args([])
+        self.assertFalse(args.docker)
+        self.assertIsNone(args.docker_command)
+        self.assertIsNone(args.docker_image)
+
+    def test_docker(self):
+        args = parse_args(['--docker'])
+        self.assertTrue(args.docker)
+        self.assertIsNone(args.docker_command)
+        self.assertEqual(DEFAULT_IMAGE, args.docker_image)
+
+    def test_docker_options(self):
+        args = parse_args(
+            [
+                '--docker',
+                '--docker-command',
+                'podman',
+                '--docker-image',
+                'example.com/python:{version}',
+            ]
+        )
+        self.assertEqual('podman', args.docker_command)
+        self.assertEqual('example.com/python:{version}', args.docker_image)
+
+    def test_docker_options_require_docker(self):
+        self.assertIn(
+            '--docker-command requires --docker',
+            self.error(['--docker-command', 'podman']),
+        )
+        self.assertIn(
+            '--docker-image requires --docker',
+            self.error(['--docker-image', 'python:{version}']),
+        )
+
+    def test_docker_image_needs_version(self):
+        message = self.error(['--docker', '--docker-image', 'python:3.12'])
+        self.assertIn(
+            'argument --docker-image: must contain {version}', message
+        )
+
+    def test_image_template(self):
+        self.assertEqual('a:{version}', image_template('a:{version}'))
+        with self.assertRaises(ArgumentTypeError):
+            image_template('a:latest')
+
+    def test_docker_build_sdists_rejected(self):
+        self.assertIn(
+            '--build-sdists is not supported with --docker',
+            self.error(['--docker', '--build-sdists']),
+        )
+        # Fine on its own
+        self.assertTrue(parse_args(['--build-sdists']).build_sdists)
+
+
+class TestContainerTargets(TestCase):
+    def targets(self, python_versions, prepared=None, engine_error=None):
+        args = parse_args(['--docker', '--docker-command', 'podman'])
+        with (
+            patch(
+                'proviso.main.find_engine',
+                return_value='/usr/bin/podman',
+                side_effect=engine_error,
+            ) as mock_find,
+            patch(
+                'proviso.main.prepare_target', side_effect=prepared
+            ) as mock_prepare,
+            patch('proviso.main.exit', side_effect=SystemExit) as mock_exit,
+            patch('proviso.main.log') as mock_log,
+        ):
+            try:
+                result = container_targets(args, '/proj', python_versions)
+            except SystemExit:
+                mock_exit.assert_called_once_with(1)
+                result = None
+        return result, mock_find, mock_prepare, mock_log
+
+    def test_targets(self):
+        a = _target('3.10', (3, 10, 1), ['a'], ['py3-none-any'])
+        b = _target('3.12', (3, 12, 9), ['b'], ['py3-none-any'], name='Proj')
+        result, mock_find, mock_prepare, _ = self.targets(
+            ['3.10', '3.12'], [a, b]
+        )
+        self.assertEqual({'3.10': a, '3.12': b}, result)
+        mock_find.assert_called_once_with('podman')
+        self.assertEqual(
+            [
+                mock_call('/usr/bin/podman', DEFAULT_IMAGE, '3.10', '/proj'),
+                mock_call('/usr/bin/podman', DEFAULT_IMAGE, '3.12', '/proj'),
+            ],
+            mock_prepare.call_args_list,
+        )
+
+    def test_no_versions(self):
+        result, mock_find, _, mock_log = self.targets([])
+        self.assertIsNone(result)
+        mock_log.error.assert_called_once_with('No Python versions to target')
+        mock_find.assert_not_called()
+
+    def test_major_series_rejected(self):
+        result, mock_find, _, mock_log = self.targets(['3.12', '3'])
+        self.assertIsNone(result)
+        self.assertIn(
+            'Python version 3 is a whole major series',
+            mock_log.error.call_args.args[0],
+        )
+        mock_find.assert_not_called()
+
+    def test_container_error(self):
+        for kwargs in (
+            {'engine_error': ContainerError('No usable container engine')},
+            {'prepared': ContainerError('No usable container engine')},
+        ):
+            with self.subTest(kwargs=kwargs):
+                result, _, _, mock_log = self.targets(['3.12'], **kwargs)
+                self.assertIsNone(result)
+                mock_log.error.assert_called_once_with(
+                    'No usable container engine'
+                )
+
+    def test_name_mismatch(self):
+        a = _target('3.10', (3, 10, 1), [], ['py3-none-any'], name='proj')
+        b = _target('3.12', (3, 12, 9), [], ['py3-none-any'], name='other')
+        result, _, _, mock_log = self.targets(['3.10', '3.12'], [a, b])
+        self.assertIsNone(result)
+        mock_log.error.assert_called_once_with(
+            'The project name differs between Python versions: 3.10: proj, '
+            '3.12: other'
+        )
+
+
+class TestResolveAndWrite(TestCase):
+    def run_main(self, argv, targets=None, metadata=None, resolve=None):
+        """Run resolve_and_write with the containers and index mocked.
+
+        Returns the output and the resolve calls as (python_version,
+        requirements, environment).
+        """
+        calls = []
+
+        def fake_resolve(requirements, python_version, **kwargs):
+            calls.append(
+                (python_version, requirements, kwargs.get('environment'))
+            )
+            return resolve(python_version, requirements)
+
+        with TemporaryDirectory() as tmpdir:
+            output = join(tmpdir, 'requirements.txt')
+            args = parse_args(
+                argv + ['--directory', tmpdir, '--filename', output]
+            )
+            with (
+                patch(
+                    'proviso.main.find_engine', return_value='/usr/bin/podman'
+                ) as mock_find,
+                patch(
+                    'proviso.main.prepare_target',
+                    side_effect=lambda engine, image, version, directory: targets[
+                        version
+                    ],
+                ) as mock_prepare,
+                patch(
+                    'proviso.main.build_project_metadata', return_value=metadata
+                ) as mock_build,
+                patch('proviso.main.Resolver') as mock_resolver,
+                patch('proviso.main.exit', side_effect=SystemExit) as mock_exit,
+                patch('proviso.main.log') as mock_log,
+                patch('proviso.main.argv', ['proviso']),
+            ):
+                mock_resolver.return_value.resolve.side_effect = fake_resolve
+                try:
+                    resolve_and_write(args, 'session', ['https://idx/simple/'])
+                except SystemExit:
+                    mock_exit.assert_called_once_with(1)
+                    content = None
+                else:
+                    with open(output) as fh:
+                        content = fh.read()
+        return SimpleNamespace(
+            content=content,
+            calls=calls,
+            find=mock_find,
+            prepare=mock_prepare,
+            build=mock_build,
+            resolver=mock_resolver,
+            log=mock_log,
+            directory=tmpdir,
+        )
+
+    def docker_targets(self):
+        return {
+            '3.9': _target(
+                '3.9',
+                (3, 9, 25),
+                ['six', 'importlib-metadata (<5)', 'ujson; extra == "fast"'],
+                ['cp39-cp39-manylinux_2_36_x86_64', 'py3-none-any'],
+                provides_extra=['fast'],
+            ),
+            '3.14': _target(
+                '3.14',
+                (3, 14, 2),
+                ['six', 'attrs>=23', 'orjson; extra == "speed"'],
+                ['cp314-cp314-manylinux_2_41_x86_64', 'py3-none-any'],
+                provides_extra=['speed'],
+            ),
+        }
+
+    @staticmethod
+    def resolve_names(python_version, requirements):
+        return {
+            r.name: {'version': f'1.{python_version}'} for r in requirements
+        }
+
+    def test_docker_each_target_its_own(self):
+        targets = self.docker_targets()
+        result = self.run_main(
+            [
+                '--docker',
+                '--python-versions',
+                '3.9,3.14',
+                '--cooldown-days',
+                '0',
+            ],
+            targets=targets,
+            resolve=self.resolve_names,
+        )
+        result.build.assert_not_called()
+        result.find.assert_called_once_with(None)
+        self.assertEqual(
+            [
+                mock_call(
+                    '/usr/bin/podman', DEFAULT_IMAGE, '3.9', result.directory
+                ),
+                mock_call(
+                    '/usr/bin/podman', DEFAULT_IMAGE, '3.14', result.directory
+                ),
+            ],
+            result.prepare.call_args_list,
+        )
+        # One resolver, shared by every target
+        result.resolver.assert_called_once_with(
+            index_urls=['https://idx/simple/'], session='session', keyring=False
+        )
+        # Each target resolves its own requirements in its own environment
+        self.assertEqual(
+            [
+                (
+                    '3.9',
+                    targets['3.9'].metadata.requires_dist,
+                    targets['3.9'].environment,
+                ),
+                (
+                    '3.14',
+                    targets['3.14'].metadata.requires_dist,
+                    targets['3.14'].environment,
+                ),
+            ],
+            result.calls,
+        )
+        self.assertNotEqual(
+            targets['3.9'].environment.tags, targets['3.14'].environment.tags
+        )
+        kwargs = result.resolver.return_value.resolve.call_args.kwargs
+        # Every extra of any target, all by default
+        self.assertEqual(['fast', 'speed'], kwargs['extras'])
+        self.assertEqual('proj', kwargs['project_name'])
+        self.assertIsNone(kwargs['exclude_newer_than'])
+        self.assertFalse(kwargs['build_sdists'])
+        self.assertEqual(
+            '''# DO NOT EDIT THIS FILE DIRECTLY - use proviso
+x-python-version-not-supported; python_version!='3.9' and python_version!='3.14'
+attrs==1.3.14; python_version=='3.14'
+importlib-metadata==1.3.9; python_version=='3.9'
+orjson==1.3.14; python_version=='3.14'
+six==1.3.9; python_version=='3.9'
+six==1.3.14; python_version=='3.14'
+ujson==1.3.9; python_version=='3.9'
+''',
+            result.content,
+        )
+        infos = [c.args[0] for c in result.log.info.call_args_list]
+        self.assertIn(
+            'Project: proj 1.0, extras: fast, speed, python_versions: 3.9, '
+            '3.14',
+            infos,
+        )
+        self.assertIn(
+            'Requirements for Python 3.9: six, importlib-metadata<5, '
+            'ujson; extra == "fast"',
+            infos,
+        )
+
+    def test_docker_extras_from_any_target(self):
+        targets = self.docker_targets()
+        result = self.run_main(
+            ['--docker', '--python-versions', '3.9,3.14', '--extras', 'speed'],
+            targets=targets,
+            resolve=self.resolve_names,
+        )
+        kwargs = result.resolver.return_value.resolve.call_args.kwargs
+        self.assertEqual({'speed'}, kwargs['extras'])
+        self.assertIsNotNone(kwargs['exclude_newer_than'])
+
+    def test_docker_unknown_extra(self):
+        result = self.run_main(
+            ['--docker', '--python-versions', '3.9,3.14', '--extras', 'nope'],
+            targets=self.docker_targets(),
+        )
+        self.assertIsNone(result.content)
+        self.assertEqual(
+            'Invalid extras requested: nope. Available extras: fast, speed',
+            result.log.error.call_args.args[0],
+        )
+        result.resolver.assert_not_called()
+
+    def test_docker_version_differs(self):
+        targets = self.docker_targets()
+        targets['3.14'].metadata = Metadata.from_raw(
+            {'name': 'Proj', 'version': '2.0'}, validate=False
+        )
+        result = self.run_main(
+            ['--docker', '--python-versions', '3.9,3.14'],
+            targets=targets,
+            resolve=self.resolve_names,
+        )
+        infos = [c.args[0] for c in result.log.info.call_args_list]
+        self.assertIn(
+            'The project version differs by Python: 3.9: 1.0, 3.14: 2.0', infos
+        )
+        # The target without requirements resolves nothing
+        self.assertEqual(
+            ('3.14', [], targets['3.14'].environment), result.calls[1]
+        )
+
+    def test_docker_major_series_rejected(self):
+        result = self.run_main(
+            ['--docker', '--python-versions', '3'], targets={}
+        )
+        self.assertIsNone(result.content)
+        result.find.assert_not_called()
+        result.resolver.assert_not_called()
+
+    def test_without_docker_no_containers(self):
+        metadata = Metadata.from_raw(
+            {
+                'name': 'proj',
+                'version': '1.0',
+                'requires_dist': ['six'],
+                'provides_extra': ['x'],
+            },
+            validate=False,
+        )
+        result = self.run_main(
+            ['--python-versions', '3.12'],
+            metadata=metadata,
+            resolve=self.resolve_names,
+        )
+        result.find.assert_not_called()
+        result.prepare.assert_not_called()
+        result.build.assert_called_once_with(result.directory)
+        self.assertEqual([('3.12', [Requirement('six')], None)], result.calls)
+        # No environment argument at all, the resolver's default
+        self.assertNotIn(
+            'environment', result.resolver.return_value.resolve.call_args.kwargs
+        )
+        self.assertEqual(
+            ['x'],
+            result.resolver.return_value.resolve.call_args.kwargs['extras'],
+        )
+        self.assertIn('six==1.3.12\n', result.content)
+
+
+class TestFindRequirementsPerTarget(TestCase):
+    def test_all_empty(self):
+        with patch('proviso.main.Resolver') as mock_resolver:
+            self.assertEqual(
+                {}, find_requirements({'3.9': [], '3.12': []}, ['3.9', '3.12'])
+            )
+        mock_resolver.assert_not_called()
+
+    def test_direct_reference_in_any_target(self):
+        requirements = {
+            '3.9': [Requirement('six')],
+            '3.12': [Requirement('pkg @ https://u:secret@example.com/p.whl')],
+        }
+        with (
+            patch('proviso.main.Resolver') as mock_resolver,
+            patch('proviso.main.exit', side_effect=SystemExit),
+            patch('proviso.main.log') as mock_log,
+        ):
+            with self.assertRaises(SystemExit):
+                find_requirements(requirements, ['3.9', '3.12'])
+        message = mock_log.error.call_args.args[0]
+        self.assertIn('direct references', message)
+        self.assertIn('pkg @ https://example.com/p.whl', message)
+        self.assertNotIn('secret', message)
+        mock_resolver.assert_not_called()
+
+    def test_self_reference_url_redacted(self):
+        requirements = {
+            '3.9': [Requirement('proj[x] @ https://u:secret@example.com/p.whl')]
+        }
+        with (
+            patch('proviso.main.Resolver') as mock_resolver,
+            patch('proviso.main.log') as mock_log,
+        ):
+            mock_resolver.return_value.resolve.return_value = {}
+            find_requirements(requirements, ['3.9'], project_name='proj')
+        infos = ' '.join(c.args[0] for c in mock_log.info.call_args_list)
+        self.assertNotIn('secret', infos)
+        self.assertIn(
+            'Requirements for Python 3.9: proj[x] @ https://example.com/p.whl',
+            infos,
+        )

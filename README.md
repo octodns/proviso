@@ -180,8 +180,93 @@ two Linux machines with different glibc versions:
   platform or an sdist, so on another platform a package can resolve to a
   different version, need `--build-sdists`, or fail to resolve.
 
-Generate the file on the platform you install on. See
+Generate the file on the platform you install on, or use
+[`--docker`](#running-target-pythons-in-containers) to resolve for the official
+`python` images' Linux and glibc instead of the host's. See
 [#39](https://github.com/octodns/proviso/issues/39).
+
+#### Running target Pythons in containers
+
+By default proviso builds your project's metadata on the host and resolves
+for the host's platform and interpreter. With `--docker`, each target Python
+runs in its own container instead:
+
+```bash
+proviso --docker --python-versions 3.12,3.13
+```
+
+For each target Python version, proviso pulls the image and runs two
+containers:
+
+- A probe that reports the interpreter's full version, its environment marker
+  values, and the wheel tags it supports. It runs without network access.
+- A build of your project's metadata under that interpreter, so a `setup.py`
+  that checks the Python version reports that Python's dependencies.
+
+Resolution, package index access, credentials, and the HTTP cache stay on the
+host. Each target resolves its own dependencies with its own marker values and
+wheel tags. `--extras` accepts an extra that any target provides, and the
+project's name must be the same for every target.
+
+The output then describes the image's Linux, CPU architecture, and glibc,
+not the host's. The probe reports the platform values, such as
+`platform_release`, from the container, which shares the host's kernel.
+
+##### Container engine
+
+`--docker` needs docker or podman. proviso uses the first of `docker` and
+`podman` that is on your `PATH` and answers `docker version` or
+`podman version`. Docker can be installed while its daemon is out of reach,
+and then proviso uses podman. To choose the engine, give its executable:
+
+```bash
+proviso --docker --docker-command podman
+```
+
+##### Images
+
+The default image is `docker.io/library/python:{version}-slim`. proviso
+replaces `{version}` with each target version as you give it, such as `3.12`
+or `3.12.4`. If the default image for an `X.Y` target can't be pulled,
+proviso tries `X.Y-rc-slim`, for a Python that's only released as a
+pre-release so far. Use another image with `--docker-image`, which must
+contain `{version}`:
+
+```bash
+proviso --docker --docker-image registry.example.com/python:{version}-slim
+```
+
+The image must run `python` with pip. proviso pulls each image before it runs
+it, and checks that the interpreter belongs to the target version. A target
+that's a whole major series, such as `3`, isn't accepted with `--docker`.
+`--build-sdists` can't be combined with `--docker` yet.
+
+##### What the build container can access
+
+- Your project directory, mounted read-only. It must be readable by an
+  unprivileged user, since the container runs as user and group 65534.
+  proviso copies the project tree into memory inside the container and builds
+  from the copy. Caches and virtualenvs, such as `.tox` and directories with a
+  `pyvenv.cfg`, aren't copied.
+- The network, since pip downloads the project's build requirements. The
+  container gets no index URLs, credentials, or other values from the host's
+  environment, so the build requirements must be available from PyPI. A
+  private index for build requirements isn't supported with `--docker` yet.
+
+On SELinux, proviso disables label separation for the build container rather
+than relabel your project directory.
+
+Containers reduce what your project's build code can do to the host, but they
+don't remove it: the containers share the host's kernel, and the build
+container has network access.
+
+##### Generating requirements for a Python the host doesn't have
+
+With `--docker`, the host doesn't need an interpreter for any target. For
+example, you can regenerate requirements for a new Python release before you
+install it. Install proviso outside the project's virtualenv, such as with
+`pipx install proviso` or `uv tool install proviso`, since you can't create
+that virtualenv for a Python the host doesn't have.
 
 #### Packages without index metadata
 
@@ -258,7 +343,8 @@ that can't be used is an error.
 usage: proviso [-h] [--directory DIRECTORY] [--extras EXTRAS] [--python-versions PYTHON_VERSIONS] [--filename FILENAME]
                [--level {DEBUG,ERROR,INFO,WARNING,debug,error,info,warning}] [--header HEADER] [--cache-db CACHE_DB |
                --no-cache] [--index-url INDEX_URL] [--extra-index-url EXTRA_INDEX_URL] [--keyring]
-               [--cooldown-days COOLDOWN_DAYS] [--pre] [--build-sdists]
+               [--cooldown-days COOLDOWN_DAYS] [--pre] [--build-sdists] [--docker] [--docker-command DOCKER_COMMAND]
+               [--docker-image DOCKER_IMAGE]
 
 Extract project requirements, resolve dependencies, and manage requirements.txt
 
@@ -301,6 +387,16 @@ options:
   --build-sdists        Allow proviso to run a package's build backend to learn its dependencies when neither the index
                         nor the sdist provides usable metadata. The build runs under the Python running proviso, not the
                         target Python, and executes the package's build code.
+  --docker              Run each target Python in a container from an official python image, with docker or podman, to
+                        learn its marker environment and wheel tags and to build the project's metadata. Resolution, index
+                        access and credentials stay on the host. See the README.
+  --docker-command DOCKER_COMMAND
+                        Container engine executable for --docker. Default: the first of docker and podman that is on the
+                        PATH and answers "version".
+  --docker-image DOCKER_IMAGE
+                        Image for each target Python with --docker, {version} is replaced by the target's version as
+                        given. Default: docker.io/library/python:{version}-slim, falling back to its -rc-slim variant for
+                        a pre-release Python.
 ```
 
 #### Features
@@ -312,6 +408,7 @@ options:
 - **Automatic Python version detection**: Uses endoflife.date API to determine currently active Python versions
 - **Extras support**: Include optional dependency groups (dev, test, etc.) from your setup.py or pyproject.toml
 - **Persistent HTTP cache**: Caches PyPI requests in the per-user cache directory between runs, following HTTP caching headers; `--no-cache` turns it off
+- **Container targets**: With `--docker`, probes each target Python and builds the project's metadata in a container from an official `python` image, so the output doesn't depend on the host's interpreter
 - **Flexible output**: Generate requirements files with custom names and locations
 
 ### Development

@@ -1,0 +1,395 @@
+#
+#
+#
+
+"""Probe target Pythons and build the project's metadata in containers.
+
+Each target Python runs in a container from an official ``python`` image,
+using docker or podman. The probe reports the interpreter's marker
+environment and wheel tags; the metadata build runs the project's build
+backend under that interpreter. Index access, credentials and the HTTP cache
+stay on the host. Everything a container returns is treated as untrusted
+input.
+"""
+
+import json
+from logging import getLogger
+from os.path import abspath
+from shutil import which
+from subprocess import TimeoutExpired, run
+
+from packaging.markers import default_environment
+from packaging.metadata import Metadata
+from packaging.utils import canonicalize_name
+
+from proviso import _container_metadata, _container_probe
+from proviso.environment import TargetEnvironment
+from proviso.series import PythonSeries
+
+log = getLogger('proviso.container')
+
+# Fully qualified, so podman doesn't apply its short-name policy
+DEFAULT_IMAGE = 'docker.io/library/python:{version}-slim'
+# Tried when DEFAULT_IMAGE can't be pulled for an X.Y target, for
+# pre-release Pythons
+DEFAULT_RC_IMAGE = 'docker.io/library/python:{version}-rc-slim'
+
+# Tried in this order when no engine is given
+ENGINES = ('docker', 'podman')
+# How long to wait for an engine's pre-flight `version` answer, in seconds
+PREFLIGHT_TIMEOUT = 60
+
+# Options shared by every run, the container gets no privileges
+RUN_OPTIONS = (
+    '--rm',
+    '--pull=never',
+    '--read-only',
+    '--user',
+    '65534:65534',
+    '--cap-drop',
+    'ALL',
+    '--security-opt',
+    'no-new-privileges',
+)
+
+# The metadata build's environment, nothing comes from the host's
+BUILD_ENVIRONMENT = (
+    'HOME=/tmp',
+    'PIP_NO_CACHE_DIR=1',
+    'PIP_DISABLE_PIP_VERSION_CHECK=1',
+    'PIP_NO_INPUT=1',
+    'PYTHONDONTWRITEBYTECODE=1',
+)
+
+# Where the project is mounted in the build container
+SOURCE_MOUNT = '/src'
+
+# The in-container scripts' exit statuses, see _container_probe and
+# _container_metadata. 1 is the engine's
+EXIT_OK = 0
+EXIT_SCRIPT_FAILED = 3
+EXIT_SCRIPT_ERROR = 4
+# The engine's own: it, or the image, failed before the command ran
+EXIT_ENGINE = 125
+EXIT_NOT_EXECUTABLE = 126
+EXIT_NOT_FOUND = 127
+
+
+class ContainerError(Exception):
+    """An engine, image, probe or build failure, with a message for users."""
+
+
+def _module_source(module):
+    with open(module.__file__) as fh:
+        return fh.read()
+
+
+def run_engine(argv, timeout=None):
+    """Run an engine command, return (exit status, stdout, stderr).
+
+    Every engine invocation goes through here. The engine inherits the host
+    environment, it may need DOCKER_HOST, XDG_RUNTIME_DIR and the like; only
+    the containers are kept clean. Output is decoded leniently since it may
+    come from a container.
+    """
+    try:
+        result = run(argv, capture_output=True, timeout=timeout)
+    except OSError as e:
+        raise ContainerError(f'Unable to run {argv[0]}: {e}') from None
+    except TimeoutExpired:
+        raise ContainerError(
+            f'{argv[0]} {argv[1]} didn\'t finish within {timeout} seconds'
+        ) from None
+    return (
+        result.returncode,
+        result.stdout.decode('utf-8', errors='replace'),
+        result.stderr.decode('utf-8', errors='replace'),
+    )
+
+
+def _with_output(message, stderr):
+    stderr = stderr.strip()
+    if not stderr:
+        return message
+    return f'''{message}
+
+captured stderr:
+--------------------------------------------------------------------------------
+{stderr}
+--------------------------------------------------------------------------------'''
+
+
+def find_engine(command=None):
+    """Return the path of the container engine to use.
+
+    That's command when it's given, otherwise the first of ENGINES. Either
+    way it must be on the PATH and answer `version`, docker can be installed
+    with its daemon out of reach. Raises ContainerError saying what was tried
+    when none works.
+    """
+    candidates = (command,) if command else ENGINES
+    problems = []
+    for candidate in candidates:
+        path = which(candidate)
+        if path is None:
+            problems.append(f'{candidate}: not found')
+            continue
+        try:
+            status, _, stderr = run_engine(
+                [path, 'version'], timeout=PREFLIGHT_TIMEOUT
+            )
+        except ContainerError as e:
+            problems.append(f'{candidate}: {e}')
+            continue
+        if status != 0:
+            detail = stderr.strip() or 'no error output'
+            problems.append(
+                f'{candidate}: `{candidate} version` exited {status}: {detail}'
+            )
+            continue
+        return path
+    tried = '\n'.join(f'  {problem}' for problem in problems)
+    raise ContainerError(f'No usable container engine found:\n{tried}')
+
+
+def image_name(template, version):
+    """Return the image for a target, {version} in template replaced."""
+    return template.replace('{version}', version)
+
+
+def pull_image(engine, template, version):
+    """Pull the image for a target Python and return its name.
+
+    With DEFAULT_IMAGE and an X.Y target, DEFAULT_RC_IMAGE is tried when the
+    final release's image can't be pulled.
+    """
+    templates = [template]
+    if template == DEFAULT_IMAGE and len(PythonSeries(version).release) == 2:
+        templates.append(DEFAULT_RC_IMAGE)
+    failures = []
+    for candidate in templates:
+        image = image_name(candidate, version)
+        log.info(f'Pulling {image}')
+        status, _, stderr = run_engine([engine, 'pull', image])
+        if status == 0:
+            return image
+        failures.append(
+            _with_output(
+                f'Unable to pull {image}, exit status {status}', stderr
+            )
+        )
+    raise ContainerError('\n'.join(failures))
+
+
+def _run_script(argv, what, script_failed):
+    """Run a container, return its stdout or raise ContainerError.
+
+    what names the run in messages, script_failed describes the script's
+    own failure, see EXIT_SCRIPT_FAILED.
+    """
+    status, stdout, stderr = run_engine(argv)
+    if status == EXIT_OK:
+        return stdout
+    if status == EXIT_SCRIPT_FAILED:
+        message = script_failed
+    elif status == EXIT_SCRIPT_ERROR:
+        message = f'{what} failed with an internal error'
+    elif status == EXIT_ENGINE:
+        message = (
+            f'{what} failed: the container engine or image reported an error'
+        )
+    elif status in (EXIT_NOT_EXECUTABLE, EXIT_NOT_FOUND):
+        message = (
+            f"{what} failed: the image can't run python, exit status {status}"
+        )
+    else:
+        message = f'{what} failed: the container engine exited {status}'
+    raise ContainerError(_with_output(message, stderr))
+
+
+def _parse_json_object(stdout, what):
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        raise ContainerError(f'{what} printed invalid JSON') from None
+    if not isinstance(data, dict):
+        raise ContainerError(f'{what} printed JSON that isn\'t an object')
+    return data
+
+
+def _is_str_list(value):
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+def probe_argv(engine, image):
+    """Return the probe's command line, no mounts and no network."""
+    return [
+        engine,
+        'run',
+        *RUN_OPTIONS,
+        '--network',
+        'none',
+        image,
+        'python',
+        '-I',
+        '-c',
+        _module_source(_container_probe),
+    ]
+
+
+def probe(engine, image, version):
+    """Probe a target's interpreter in image.
+
+    Returns its (major, minor, micro) and its TargetEnvironment. The
+    interpreter must belong to the target series version.
+    """
+    what = f'Probing {image}'
+    stdout = _run_script(
+        probe_argv(engine, image),
+        what,
+        f"{what} failed: pip's vendored packaging can't be imported",
+    )
+    data = _parse_json_object(stdout, what)
+
+    python = data.get('python')
+    if not (
+        isinstance(python, list)
+        and len(python) == 3
+        and all(type(part) is int for part in python)
+    ):
+        raise ContainerError(f'{what} returned an invalid Python version')
+    release = tuple(python)
+    full_version = '.'.join(map(str, release))
+    if not PythonSeries(version).contains(release):
+        raise ContainerError(
+            f'{image} runs Python {full_version}, which isn\'t Python '
+            f'{version}'
+        )
+
+    markers = data.get('markers')
+    if not isinstance(markers, dict) or not all(
+        isinstance(v, str) for v in markers.values()
+    ):
+        raise ContainerError(f'{what} returned an invalid marker environment')
+    missing = sorted(set(default_environment()) - set(markers))
+    if missing:
+        raise ContainerError(
+            f'{what} returned a marker environment without '
+            f'{", ".join(missing)}'
+        )
+
+    tags = data.get('tags')
+    if not _is_str_list(tags) or not tags:
+        raise ContainerError(f'{what} returned invalid wheel tags')
+    try:
+        environment = TargetEnvironment(markers, tags)
+    except ValueError:
+        raise ContainerError(f'{what} returned invalid wheel tags') from None
+
+    return release, environment
+
+
+def metadata_argv(engine, image, directory):
+    """Return the metadata build's command line.
+
+    The project directory is mounted read-only. The container gets the
+    default network, pip fetches the build requirements, but nothing from
+    the host's environment. :Z or :z would relabel the user's directory, so
+    SELinux separation is disabled for this container instead.
+    """
+    directory = abspath(directory)
+    if ':' in directory or ',' in directory:
+        raise ContainerError(
+            f"The project directory {directory} can't be mounted into a "
+            'container, its path contains a : or ,'
+        )
+    environment = []
+    for value in BUILD_ENVIRONMENT:
+        environment.extend(('-e', value))
+    return [
+        engine,
+        'run',
+        *RUN_OPTIONS,
+        '--tmpfs',
+        '/tmp',
+        '--security-opt',
+        'label=disable',
+        *environment,
+        '-v',
+        f'{directory}:{SOURCE_MOUNT}:ro',
+        image,
+        'python',
+        '-I',
+        '-c',
+        _module_source(_container_metadata),
+        SOURCE_MOUNT,
+    ]
+
+
+def project_metadata(engine, image, directory):
+    """Build the project's metadata in image, return a Metadata.
+
+    Only what proviso uses is carried over: name, version, Requires-Dist and
+    Provides-Extra, parsed leniently.
+    """
+    what = f'Building the project metadata in {image}'
+    stdout = _run_script(
+        metadata_argv(engine, image, directory),
+        what,
+        f'Failed to build project in {image}.',
+    )
+    data = _parse_json_object(stdout, what)
+
+    raw = {}
+    for key in ('name', 'version'):
+        value = data.get(key)
+        if not isinstance(value, str) or not value:
+            raise ContainerError(f'{what} returned an invalid {key}')
+        raw[key] = value
+    for key in ('requires_dist', 'provides_extra'):
+        value = data.get(key, [])
+        if not _is_str_list(value):
+            raise ContainerError(f'{what} returned an invalid {key}')
+        raw[key] = value
+
+    metadata = Metadata.from_raw(raw, validate=False)
+    try:
+        # Parsed on first access, so do it here where errors are reported
+        metadata.name
+        metadata.version
+        metadata.requires_dist
+        metadata.provides_extra
+    except ValueError as e:
+        raise ContainerError(f'{what} returned invalid metadata: {e}') from None
+    return metadata
+
+
+class ContainerTarget:
+    """What a target Python's container reported."""
+
+    def __init__(self, version, image, release, environment, metadata):
+        self.version = version
+        self.image = image
+        self.release = release
+        self.environment = environment
+        self.metadata = metadata
+
+    @property
+    def full_version(self):
+        return '.'.join(map(str, self.release))
+
+    @property
+    def name(self):
+        return canonicalize_name(self.metadata.name)
+
+
+def prepare_target(engine, template, version, directory):
+    """Pull, probe and build the project metadata for one target Python."""
+    image = pull_image(engine, template, version)
+    log.info(f'Python {version}: using {engine} with {image}')
+    release, environment = probe(engine, image, version)
+    full_version = '.'.join(map(str, release))
+    log.info(f'Python {version}: {image} runs Python {full_version}')
+    log.info(f'Python {version}: building the project metadata in {image}')
+    metadata = project_metadata(engine, image, directory)
+    return ContainerTarget(version, image, release, environment, metadata)

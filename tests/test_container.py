@@ -1,0 +1,591 @@
+import json
+from subprocess import CompletedProcess, TimeoutExpired
+from unittest import TestCase
+from unittest.mock import call, patch
+
+from packaging.markers import default_environment
+from packaging.metadata import Metadata
+from packaging.requirements import Requirement
+from packaging.tags import Tag
+
+from proviso import _container_metadata, _container_probe
+from proviso.container import (
+    DEFAULT_IMAGE,
+    ContainerError,
+    ContainerTarget,
+    find_engine,
+    image_name,
+    metadata_argv,
+    prepare_target,
+    probe,
+    probe_argv,
+    project_metadata,
+    pull_image,
+    run_engine,
+)
+
+ENGINE = '/usr/bin/podman'
+IMAGE = 'docker.io/library/python:3.12-slim'
+MARKERS = dict(
+    default_environment(),
+    python_version='3.12',
+    python_full_version='3.12.4',
+    implementation_version='3.12.4',
+)
+TAGS = ['cp312-cp312-manylinux_2_36_x86_64', 'py3-none-any']
+
+
+def source(module):
+    with open(module.__file__) as fh:
+        return fh.read()
+
+
+def probe_output(**overrides):
+    data = {'python': [3, 12, 4], 'markers': MARKERS, 'tags': TAGS}
+    data.update(overrides)
+    return json.dumps(data)
+
+
+def metadata_output(**overrides):
+    data = {
+        'name': 'Proj-B',
+        'version': '0.1',
+        'requires_dist': ['six', 'importlib-metadata (<5)'],
+        'provides_extra': ['fast'],
+        'summary': 'ignored',
+    }
+    data.update(overrides)
+    return json.dumps(data)
+
+
+class TestRunEngine(TestCase):
+    def test_runs_argv_and_decodes(self):
+        result = CompletedProcess(['x'], 3, b'out \xff', b'err')
+        with patch('proviso.container.run', return_value=result) as mock_run:
+            self.assertEqual(
+                (3, 'out �', 'err'), run_engine(['podman', 'version'])
+            )
+        mock_run.assert_called_once_with(
+            ['podman', 'version'], capture_output=True, timeout=None
+        )
+
+    def test_timeout(self):
+        with patch(
+            'proviso.container.run',
+            side_effect=TimeoutExpired(['podman', 'version'], 60),
+        ):
+            with self.assertRaises(ContainerError) as ctx:
+                run_engine(['podman', 'version'], timeout=60)
+        self.assertEqual(
+            "podman version didn't finish within 60 seconds", str(ctx.exception)
+        )
+
+    def test_os_error(self):
+        with patch(
+            'proviso.container.run', side_effect=PermissionError('denied')
+        ):
+            with self.assertRaises(ContainerError) as ctx:
+                run_engine(['/x/podman', 'version'])
+        self.assertEqual('Unable to run /x/podman: denied', str(ctx.exception))
+
+
+class TestFindEngine(TestCase):
+    def find(self, which, results, command=None):
+        with patch(
+            'proviso.container.which', side_effect=lambda c: which.get(c)
+        ):
+            with patch(
+                'proviso.container.run_engine', side_effect=results
+            ) as mock_run:
+                try:
+                    return find_engine(command), mock_run
+                except ContainerError as e:
+                    return e, mock_run
+
+    def test_docker(self):
+        engine, mock_run = self.find(
+            {'docker': '/usr/bin/docker', 'podman': '/usr/bin/podman'},
+            [(0, 'ok', '')],
+        )
+        self.assertEqual('/usr/bin/docker', engine)
+        mock_run.assert_called_once_with(
+            ['/usr/bin/docker', 'version'], timeout=60
+        )
+
+    def test_docker_daemon_unreachable_falls_back_to_podman(self):
+        engine, mock_run = self.find(
+            {'docker': '/usr/bin/docker', 'podman': '/usr/bin/podman'},
+            [(1, '', 'Cannot connect to the Docker daemon\n'), (0, 'ok', '')],
+        )
+        self.assertEqual('/usr/bin/podman', engine)
+        self.assertEqual(
+            [
+                call(['/usr/bin/docker', 'version'], timeout=60),
+                call(['/usr/bin/podman', 'version'], timeout=60),
+            ],
+            mock_run.call_args_list,
+        )
+
+    def test_docker_missing(self):
+        engine, _ = self.find({'podman': '/usr/bin/podman'}, [(0, '', '')])
+        self.assertEqual('/usr/bin/podman', engine)
+
+    def test_none_usable(self):
+        error, _ = self.find(
+            {'docker': '/usr/bin/docker'},
+            [(1, '', 'Cannot connect to the Docker daemon')],
+        )
+        self.assertIsInstance(error, ContainerError)
+        self.assertEqual(
+            'No usable container engine found:\n'
+            '  docker: `docker version` exited 1: Cannot connect to the '
+            'Docker daemon\n'
+            '  podman: not found',
+            str(error),
+        )
+
+    def test_preflight_without_output_or_run_error(self):
+        error, _ = self.find(
+            {'docker': '/usr/bin/docker', 'podman': '/usr/bin/podman'},
+            [(2, '', ''), ContainerError('Unable to run /usr/bin/podman: x')],
+        )
+        self.assertEqual(
+            'No usable container engine found:\n'
+            '  docker: `docker version` exited 2: no error output\n'
+            '  podman: Unable to run /usr/bin/podman: x',
+            str(error),
+        )
+
+    def test_explicit_command(self):
+        engine, mock_run = self.find(
+            {'/opt/sudo-docker': '/opt/sudo-docker', 'docker': '/x'},
+            [(0, '', '')],
+            command='/opt/sudo-docker',
+        )
+        self.assertEqual('/opt/sudo-docker', engine)
+        mock_run.assert_called_once_with(
+            ['/opt/sudo-docker', 'version'], timeout=60
+        )
+
+    def test_explicit_command_missing(self):
+        error, mock_run = self.find(
+            {'docker': '/usr/bin/docker'}, [], command='nerdctl'
+        )
+        self.assertEqual(
+            'No usable container engine found:\n  nerdctl: not found',
+            str(error),
+        )
+        mock_run.assert_not_called()
+
+
+class TestPullImage(TestCase):
+    def pull(self, results, template=DEFAULT_IMAGE, version='3.12'):
+        with patch(
+            'proviso.container.run_engine', side_effect=results
+        ) as mock_run:
+            try:
+                return pull_image(ENGINE, template, version), mock_run
+            except ContainerError as e:
+                return e, mock_run
+
+    def test_image_name(self):
+        self.assertEqual(
+            'docker.io/library/python:3.12.4-slim',
+            image_name(DEFAULT_IMAGE, '3.12.4'),
+        )
+        # Only {version} is replaced, other braces are left alone
+        self.assertEqual('r/{x}:3.12', image_name('r/{x}:{version}', '3.12'))
+
+    def test_default(self):
+        image, mock_run = self.pull([(0, '', '')])
+        self.assertEqual(IMAGE, image)
+        mock_run.assert_called_once_with([ENGINE, 'pull', IMAGE])
+
+    def test_falls_back_to_rc(self):
+        image, mock_run = self.pull(
+            [(125, '', 'manifest unknown'), (0, '', '')], version='3.16'
+        )
+        self.assertEqual('docker.io/library/python:3.16-rc-slim', image)
+        self.assertEqual(
+            [
+                call([ENGINE, 'pull', 'docker.io/library/python:3.16-slim']),
+                call([ENGINE, 'pull', 'docker.io/library/python:3.16-rc-slim']),
+            ],
+            mock_run.call_args_list,
+        )
+
+    def test_both_fail(self):
+        error, _ = self.pull(
+            [(125, '', 'manifest unknown'), (125, '', 'not found')],
+            version='3.99',
+        )
+        message = str(error)
+        self.assertIn(
+            'Unable to pull docker.io/library/python:3.99-slim, exit status '
+            '125',
+            message,
+        )
+        self.assertIn('manifest unknown', message)
+        self.assertIn(
+            'Unable to pull docker.io/library/python:3.99-rc-slim, exit '
+            'status 125',
+            message,
+        )
+        self.assertIn('not found', message)
+
+    def test_custom_template_no_fallback(self):
+        error, mock_run = self.pull(
+            [(125, '', '')], template='example.com/py:{version}'
+        )
+        self.assertEqual(
+            'Unable to pull example.com/py:3.12, exit status 125', str(error)
+        )
+        mock_run.assert_called_once()
+
+    def test_patch_version_no_fallback(self):
+        error, mock_run = self.pull([(125, '', 'nope')], version='3.12.99')
+        self.assertIn('python:3.12.99-slim', str(error))
+        mock_run.assert_called_once()
+
+
+class TestProbe(TestCase):
+    def probe(self, result, version='3.12'):
+        with patch(
+            'proviso.container.run_engine', return_value=result
+        ) as mock_run:
+            try:
+                return probe(ENGINE, IMAGE, version), mock_run
+            except ContainerError as e:
+                return e, mock_run
+
+    def test_argv(self):
+        self.assertEqual(
+            [
+                ENGINE,
+                'run',
+                '--rm',
+                '--pull=never',
+                '--read-only',
+                '--user',
+                '65534:65534',
+                '--cap-drop',
+                'ALL',
+                '--security-opt',
+                'no-new-privileges',
+                '--network',
+                'none',
+                IMAGE,
+                'python',
+                '-I',
+                '-c',
+                source(_container_probe),
+            ],
+            probe_argv(ENGINE, IMAGE),
+        )
+
+    def test_success(self):
+        (release, environment), mock_run = self.probe((0, probe_output(), ''))
+        mock_run.assert_called_once_with(probe_argv(ENGINE, IMAGE))
+        self.assertEqual((3, 12, 4), release)
+        self.assertEqual(MARKERS, environment.markers)
+        self.assertEqual(
+            (
+                Tag('cp312', 'cp312', 'manylinux_2_36_x86_64'),
+                Tag('py3', 'none', 'any'),
+            ),
+            environment.tags,
+        )
+
+    def test_exact_version(self):
+        (release, _), _ = self.probe((0, probe_output(), ''), version='3.12.4')
+        self.assertEqual((3, 12, 4), release)
+
+    def test_series_mismatch(self):
+        error, _ = self.probe((0, probe_output(), ''), version='3.11')
+        self.assertEqual(
+            f"{IMAGE} runs Python 3.12.4, which isn't Python 3.11", str(error)
+        )
+        error, _ = self.probe((0, probe_output(), ''), version='3.12.5')
+        self.assertIsInstance(error, ContainerError)
+
+    def test_exit_statuses(self):
+        for status, expected in (
+            (3, "pip's vendored packaging can't be imported"),
+            (4, 'failed with an internal error'),
+            (125, 'the container engine or image reported an error'),
+            (126, "the image can't run python, exit status 126"),
+            (127, "the image can't run python, exit status 127"),
+            (1, 'the container engine exited 1'),
+            (2, 'the container engine exited 2'),
+            (137, 'the container engine exited 137'),
+        ):
+            with self.subTest(status=status):
+                error, _ = self.probe((status, '', 'some stderr'))
+                self.assertIsInstance(error, ContainerError)
+                message = str(error)
+                self.assertTrue(message.startswith(f'Probing {IMAGE}'))
+                self.assertIn(expected, message)
+                self.assertIn('captured stderr:', message)
+                self.assertIn('some stderr', message)
+
+    def test_exit_status_without_stderr(self):
+        error, _ = self.probe((125, '', '  \n'))
+        self.assertNotIn('captured stderr', str(error))
+
+    def test_invalid_output(self):
+        bad_tags = 'Probing {} returned invalid wheel tags'.format(IMAGE)
+        bad_python = 'Probing {} returned an invalid Python version'.format(
+            IMAGE
+        )
+        bad_markers = (
+            'Probing {} returned an invalid marker environment'.format(IMAGE)
+        )
+        for stdout, expected in (
+            ('', 'printed invalid JSON'),
+            ('{"python": ', 'printed invalid JSON'),
+            ('[1, 2]', "printed JSON that isn't an object"),
+            (probe_output(python=None), bad_python),
+            (probe_output(python=[3, 12]), bad_python),
+            (probe_output(python=[3, 12, '4']), bad_python),
+            (probe_output(python=[3, 12, True]), bad_python),
+            (probe_output(python='3.12.4'), bad_python),
+            (probe_output(markers=None), bad_markers),
+            (probe_output(markers=['a']), bad_markers),
+            (probe_output(markers=dict(MARKERS, os_name=1)), bad_markers),
+            (probe_output(tags=None), bad_tags),
+            (probe_output(tags=[]), bad_tags),
+            (probe_output(tags='py3-none-any'), bad_tags),
+            (probe_output(tags=['py3-none-any', 3]), bad_tags),
+            (probe_output(tags=['not a tag']), bad_tags),
+            # Compressed tags stand for several, a probe never prints them
+            (probe_output(tags=['py2.py3-none-any']), bad_tags),
+        ):
+            with self.subTest(stdout=stdout):
+                error, _ = self.probe((0, stdout, ''))
+                self.assertIsInstance(error, ContainerError)
+                self.assertIn(expected, str(error))
+
+    def test_incomplete_markers(self):
+        markers = dict(MARKERS)
+        del markers['sys_platform']
+        del markers['os_name']
+        error, _ = self.probe((0, probe_output(markers=markers), ''))
+        self.assertEqual(
+            f'Probing {IMAGE} returned a marker environment without '
+            'os_name, sys_platform',
+            str(error),
+        )
+
+    def test_extra_markers_kept(self):
+        markers = dict(MARKERS, future_key='x')
+        (_, environment), _ = self.probe((0, probe_output(markers=markers), ''))
+        self.assertEqual('x', environment.markers['future_key'])
+
+
+class TestProjectMetadata(TestCase):
+    def build(self, result, directory='/home/me/proj'):
+        with patch(
+            'proviso.container.run_engine', return_value=result
+        ) as mock_run:
+            try:
+                return project_metadata(ENGINE, IMAGE, directory), mock_run
+            except ContainerError as e:
+                return e, mock_run
+
+    def test_argv(self):
+        argv = metadata_argv(ENGINE, IMAGE, '/home/me/proj')
+        self.assertEqual(
+            [
+                ENGINE,
+                'run',
+                '--rm',
+                '--pull=never',
+                '--read-only',
+                '--user',
+                '65534:65534',
+                '--cap-drop',
+                'ALL',
+                '--security-opt',
+                'no-new-privileges',
+                '--tmpfs',
+                '/tmp',
+                '--security-opt',
+                'label=disable',
+                '-e',
+                'HOME=/tmp',
+                '-e',
+                'PIP_NO_CACHE_DIR=1',
+                '-e',
+                'PIP_DISABLE_PIP_VERSION_CHECK=1',
+                '-e',
+                'PIP_NO_INPUT=1',
+                '-e',
+                'PYTHONDONTWRITEBYTECODE=1',
+                '-v',
+                '/home/me/proj:/src:ro',
+                IMAGE,
+                'python',
+                '-I',
+                '-c',
+                source(_container_metadata),
+                '/src',
+            ],
+            argv,
+        )
+        # Default networking, pip fetches the build requirements
+        self.assertNotIn('--network', argv)
+
+    def test_argv_environment_is_fixed(self):
+        """No -e carries a host value, whatever the host environment."""
+        environ = {
+            'PROVISO_INDEX_URL': 'https://user:secret@example.com/simple/',
+            'PIP_INDEX_URL': 'https://user:secret@example.com/simple/',
+            'HOME': '/home/me',
+        }
+        with patch.dict('os.environ', environ):
+            argv = metadata_argv(ENGINE, IMAGE, '/home/me/proj')
+        values = [argv[i + 1] for i, arg in enumerate(argv) if arg == '-e']
+        # Every -e is NAME=value, never a bare NAME that copies the host's
+        self.assertTrue(all('=' in value for value in values))
+        self.assertFalse(any('secret' in arg for arg in argv))
+        self.assertFalse(any(arg.startswith('--env') for arg in argv))
+        self.assertIn('HOME=/tmp', values)
+
+    def test_argv_relative_directory_made_absolute(self):
+        with patch('proviso.container.abspath', return_value='/cwd/proj'):
+            argv = metadata_argv(ENGINE, IMAGE, 'proj')
+        self.assertIn('/cwd/proj:/src:ro', argv)
+        argv = metadata_argv(ENGINE, IMAGE, 'proj')
+        mount = argv[argv.index('-v') + 1]
+        self.assertTrue(mount.startswith('/'))
+        self.assertTrue(mount.endswith(':/src:ro'))
+        self.assertFalse(any(arg.endswith((':Z', ':z')) for arg in argv))
+
+    def test_argv_unmountable_directory(self):
+        for directory in ('/home/me/a:b', '/home/me/a,b'):
+            with self.subTest(directory=directory):
+                with self.assertRaises(ContainerError) as ctx:
+                    metadata_argv(ENGINE, IMAGE, directory)
+                self.assertIn("can't be mounted", str(ctx.exception))
+
+    def test_success(self):
+        metadata, mock_run = self.build((0, metadata_output(), 'pip says'))
+        mock_run.assert_called_once_with(
+            metadata_argv(ENGINE, IMAGE, '/home/me/proj')
+        )
+        self.assertEqual('Proj-B', metadata.name)
+        self.assertEqual('0.1', str(metadata.version))
+        # Old setuptools' parenthesized specifiers parse
+        self.assertEqual(
+            [Requirement('six'), Requirement('importlib-metadata<5')],
+            metadata.requires_dist,
+        )
+        self.assertEqual(['fast'], metadata.provides_extra)
+
+    def test_without_requirements_or_extras(self):
+        metadata, _ = self.build(
+            (0, json.dumps({'name': 'p', 'version': '1'}), '')
+        )
+        self.assertEqual([], metadata.requires_dist)
+        self.assertEqual([], metadata.provides_extra)
+
+    def test_build_failed(self):
+        error, _ = self.build((3, '', 'error: subprocess-exited-with-error'))
+        message = str(error)
+        self.assertTrue(
+            message.startswith(f'Failed to build project in {IMAGE}.')
+        )
+        self.assertIn('error: subprocess-exited-with-error', message)
+
+    def test_other_exit_statuses(self):
+        for status, expected in (
+            (4, 'failed with an internal error'),
+            (125, 'the container engine or image reported an error'),
+            (127, "the image can't run python"),
+            (1, 'the container engine exited 1'),
+        ):
+            with self.subTest(status=status):
+                error, _ = self.build((status, '', 'details'))
+                self.assertIn(
+                    f'Building the project metadata in {IMAGE}', str(error)
+                )
+                self.assertIn(expected, str(error))
+                self.assertIn('details', str(error))
+
+    def test_invalid_output(self):
+        what = f'Building the project metadata in {IMAGE}'
+        for stdout, expected in (
+            ('not json', f'{what} printed invalid JSON'),
+            ('"str"', f"{what} printed JSON that isn't an object"),
+            (metadata_output(name=None), f'{what} returned an invalid name'),
+            (metadata_output(name=''), f'{what} returned an invalid name'),
+            (metadata_output(version=1), f'{what} returned an invalid version'),
+            (
+                metadata_output(requires_dist='six'),
+                f'{what} returned an invalid requires_dist',
+            ),
+            (
+                metadata_output(provides_extra=[None]),
+                f'{what} returned an invalid provides_extra',
+            ),
+            (
+                metadata_output(requires_dist=['six', 'pkg <<5']),
+                f"{what} returned invalid metadata: 'pkg <<5' is invalid for "
+                "'requires-dist'",
+            ),
+            (
+                metadata_output(name='not a name!'),
+                f'{what} returned invalid metadata',
+            ),
+            (
+                metadata_output(version='not a version'),
+                f'{what} returned invalid metadata',
+            ),
+            (
+                metadata_output(provides_extra=['bad extra!']),
+                f'{what} returned invalid metadata',
+            ),
+        ):
+            with self.subTest(stdout=stdout):
+                error, _ = self.build((0, stdout, ''))
+                self.assertIsInstance(error, ContainerError)
+                self.assertIn(expected, str(error))
+
+
+class TestPrepareTarget(TestCase):
+    def test_prepare_target(self):
+        environment = object()
+        metadata = object()
+        with (
+            patch(
+                'proviso.container.pull_image', return_value=IMAGE
+            ) as mock_pull,
+            patch(
+                'proviso.container.probe',
+                return_value=((3, 12, 4), environment),
+            ) as mock_probe,
+            patch(
+                'proviso.container.project_metadata', return_value=metadata
+            ) as mock_metadata,
+            patch('proviso.container.log') as mock_log,
+        ):
+            target = prepare_target(ENGINE, DEFAULT_IMAGE, '3.12', '/p')
+        mock_pull.assert_called_once_with(ENGINE, DEFAULT_IMAGE, '3.12')
+        mock_probe.assert_called_once_with(ENGINE, IMAGE, '3.12')
+        mock_metadata.assert_called_once_with(ENGINE, IMAGE, '/p')
+        self.assertEqual('3.12', target.version)
+        self.assertEqual(IMAGE, target.image)
+        self.assertEqual((3, 12, 4), target.release)
+        self.assertEqual('3.12.4', target.full_version)
+        self.assertIs(environment, target.environment)
+        self.assertIs(metadata, target.metadata)
+        messages = [c.args[0] for c in mock_log.info.call_args_list]
+        self.assertIn(f'Python 3.12: using {ENGINE} with {IMAGE}', messages)
+        self.assertIn(f'Python 3.12: {IMAGE} runs Python 3.12.4', messages)
+
+    def test_target_name_is_canonical(self):
+        metadata = Metadata.from_raw(
+            {'name': 'Proj_B', 'version': '0.1'}, validate=False
+        )
+        target = ContainerTarget('3.12', IMAGE, (3, 12, 4), None, metadata)
+        self.assertEqual('proj-b', target.name)

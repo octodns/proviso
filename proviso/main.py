@@ -6,7 +6,7 @@ from ipaddress import ip_address, ip_network
 from itertools import combinations
 from logging import DEBUG, ERROR, INFO, WARNING, basicConfig, getLogger
 from os import getcwd, getenv
-from os.path import dirname, expanduser, join
+from os.path import abspath, dirname, expanduser, join
 from sqlite3 import Error as SqliteError
 from sys import argv, exit
 from urllib.parse import urlsplit
@@ -16,6 +16,12 @@ from build import BuildBackendException
 from resolvelib import ResolutionImpossible, ResolutionTooDeep
 
 from proviso.builder import Builder
+from proviso.container import (
+    DEFAULT_IMAGE,
+    ContainerError,
+    find_engine,
+    prepare_target,
+)
 from proviso.python import Python
 from proviso.resolver import (
     MetadataUnavailableError,
@@ -48,6 +54,17 @@ URL_AUTHORITY_END = re.compile(r'[^/?#]*')
 
 INSECURE_INDEX_URL = 'it must use https, or http only for localhost'
 INVALID_INDEX_URL = "it isn't a valid URL, check its host and port"
+
+LEVELS = {
+    'DEBUG': DEBUG,
+    'INFO': INFO,
+    'WARNING': WARNING,
+    'ERROR': ERROR,
+    'debug': DEBUG,
+    'info': INFO,
+    'warning': WARNING,
+    'error': ERROR,
+}
 
 
 def build_project_metadata(directory):
@@ -342,10 +359,28 @@ def find_requirements(
     project_name=None,
     index_urls=None,
     keyring=False,
+    environments=None,
 ):
+    """Resolve the requirements for each target Python.
 
-    if not requirements:
-        return {}
+    requirements is either one list of requirements for every target, or a
+    dict with each target's own list, keyed by its Python version.
+    environments is an optional dict of each target's TargetEnvironment,
+    keyed the same way, see Resolver.resolve.
+    """
+
+    if isinstance(requirements, dict):
+        per_target = requirements
+        if not any(per_target.values()):
+            return {}
+        everything = list(
+            dict.fromkeys(r for rs in per_target.values() for r in rs)
+        )
+    else:
+        if not requirements:
+            return {}
+        per_target = None
+        everything = requirements
 
     # Direct references aren't supported. Check every requirement, whatever
     # its marker, so the result doesn't depend on the target Pythons. One on
@@ -353,7 +388,7 @@ def find_requirements(
     # is ignored, see filter_requirements
     direct = [
         redact_requirement(r)
-        for r in requirements
+        for r in everything
         if r.url is not None and not is_self_reference(r, project_name)
     ]
     if direct:
@@ -363,11 +398,15 @@ def find_requirements(
         )
         exit(1)
 
-    # A self-reference can still have a URL, which is redacted
-    shown = [
-        str(r) if r.url is None else redact_requirement(r) for r in requirements
-    ]
-    log.info(f'Requirements: {", ".join(shown)}')
+    def shown(requirements):
+        # A self-reference can still have a URL, which is redacted
+        return ', '.join(
+            str(r) if r.url is None else redact_requirement(r)
+            for r in requirements
+        )
+
+    if per_target is None:
+        log.info(f'Requirements: {shown(requirements)}')
 
     # Create one resolver instance (shared session across all Python versions)
     resolver = Resolver(index_urls=index_urls, session=session, keyring=keyring)
@@ -379,15 +418,29 @@ def find_requirements(
     for python_version in python_versions:
         log.info(f'Resolving dependencies for Python {python_version}')
 
+        target_requirements = requirements
+        if per_target is not None:
+            target_requirements = per_target[python_version]
+            log.info(
+                f'Requirements for Python {python_version}: '
+                f'{shown(target_requirements)}'
+            )
+        # Only passed when given, the resolver's default is the running
+        # interpreter's environment
+        kwargs = {}
+        if environments is not None:
+            kwargs['environment'] = environments[python_version]
+
         try:
             resolved = resolver.resolve(
-                requirements,
+                target_requirements,
                 python_version=python_version,
                 exclude_newer_than=exclude_newer_than,
                 allow_prereleases=allow_prereleases,
                 extras=extras,
                 build_sdists=build_sdists,
                 project_name=project_name,
+                **kwargs,
             )
         except (
             MetadataUnavailableError,
@@ -445,39 +498,31 @@ def write_requirements_to_file(
                 fh.write('\n')
 
 
-def parse_and_validate_args(metadata, args, session=None):
-    """Parse and validate command line arguments.
+def select_extras(args, provides_extra):
+    """Return the extras to include, all of provides_extra by default.
 
-    Args:
-        metadata: Project metadata
-        args: Parsed command line arguments
-        session: Optional cached HTTP client for API requests
-
-    Returns a dict with parsed values:
-    - directory: expanded directory path
-    - extras: set of extras to include
-    - python_versions: list of Python versions
-    - output_path: full path for output file
-    - header: header string to write to file
+    Logs an error and exits when --extras names one that isn't provided.
     """
-    # Expand user path (e.g., ~ -> /home/username)
-    directory = expanduser(args.directory)
-
-    # Parse extras from command line
     if args.extras is None:
-        extras = metadata.provides_extra or []
-    else:
-        extras = set(e.strip() for e in args.extras.split(',') if e.strip())
-        # Validate that requested extras exist
-        available_extras = set(metadata.provides_extra or [])
-        invalid_extras = extras - available_extras
-        if invalid_extras:
-            log.error(
-                f"Invalid extras requested: {', '.join(sorted(invalid_extras))}. "
-                f"Available extras: {', '.join(sorted(available_extras)) if available_extras else 'none'}"
-            )
-            exit(1)
+        return provides_extra or []
+    extras = set(e.strip() for e in args.extras.split(',') if e.strip())
+    # Validate that requested extras exist
+    available_extras = set(provides_extra or [])
+    invalid_extras = extras - available_extras
+    if invalid_extras:
+        log.error(
+            f"Invalid extras requested: {', '.join(sorted(invalid_extras))}. "
+            f"Available extras: {', '.join(sorted(available_extras)) if available_extras else 'none'}"
+        )
+        exit(1)
+    return extras
 
+
+def select_python_versions(args, session=None):
+    """Return the target Python versions, the active ones by default.
+
+    Logs an error and exits when one isn't valid or two overlap.
+    """
     if args.python_versions is None:
         # If no python versions specified, use active versions from endoflife.date
         python = Python(session=session)
@@ -514,6 +559,18 @@ def parse_and_validate_args(metadata, args, session=None):
             exit(1)
             break
 
+    return python_versions
+
+
+def output_settings(args):
+    """Return the project directory, output path and header.
+
+    The directory has ~ expanded. A filename without a directory goes in the
+    project directory. The header has [command line] replaced.
+    """
+    # Expand user path (e.g., ~ -> /home/username)
+    directory = expanduser(args.directory)
+
     # Determine output path: if filename has a directory component, use as-is;
     # otherwise place it in the project directory
     filename = args.filename
@@ -535,14 +592,177 @@ def parse_and_validate_args(metadata, args, session=None):
 
     return {
         'directory': directory,
-        'extras': extras,
-        'python_versions': python_versions,
         'output_path': output_path,
         'header': header,
     }
 
 
-def main():  # pragma: no cover
+def parse_and_validate_args(metadata, args, session=None):
+    """Parse and validate command line arguments.
+
+    Args:
+        metadata: Project metadata
+        args: Parsed command line arguments
+        session: Optional cached HTTP client for API requests
+
+    Returns a dict with parsed values:
+    - directory: expanded directory path
+    - extras: set of extras to include
+    - python_versions: list of Python versions
+    - output_path: full path for output file
+    - header: header string to write to file
+    """
+    extras = select_extras(args, metadata.provides_extra)
+    python_versions = select_python_versions(args, session=session)
+    return {
+        'extras': extras,
+        'python_versions': python_versions,
+        **output_settings(args),
+    }
+
+
+def container_targets(args, directory, python_versions):
+    """Run each target Python's containers, see proviso.container.
+
+    Returns a dict of ContainerTargets keyed by Python version. Logs an error
+    and exits when a target can't run in a container, a container fails, or
+    the targets don't agree on the project's name.
+    """
+    if not python_versions:
+        log.error('No Python versions to target')
+        exit(1)
+    for version in python_versions:
+        if len(PythonSeries(version).release) == 1:
+            log.error(
+                f'Python version {version} is a whole major series, which '
+                "--docker can't run as one image; use X.Y or X.Y.Z"
+            )
+            exit(1)
+
+    try:
+        engine = find_engine(args.docker_command)
+        log.info(f'Container engine: {engine}')
+        targets = {
+            version: prepare_target(
+                engine, args.docker_image, version, directory
+            )
+            for version in python_versions
+        }
+    except ContainerError as e:
+        log.error(str(e))
+        exit(1)
+
+    names = {target.name for target in targets.values()}
+    if len(names) > 1:
+        shown = ', '.join(
+            f'{version}: {target.metadata.name}'
+            for version, target in targets.items()
+        )
+        log.error(f'The project name differs between Python versions: {shown}')
+        exit(1)
+
+    return targets
+
+
+def resolve_and_write(args, session, index_urls):
+    """Get the project's metadata, resolve it and write the requirements.
+
+    With --docker, each target Python's metadata and environment come from
+    its containers, see container_targets. Otherwise the project is built on
+    the host and resolved for the running interpreter's environment.
+    """
+    if args.docker:
+        # The targets come first, each has its own metadata
+        python_versions = select_python_versions(args, session=session)
+        settings = output_settings(args)
+        targets = container_targets(
+            args, abspath(settings['directory']), python_versions
+        )
+        metadata = targets[python_versions[0]].metadata
+        provides_extra = sorted(
+            {
+                extra
+                for target in targets.values()
+                for extra in target.metadata.provides_extra or []
+            }
+        )
+        extras = select_extras(args, provides_extra)
+        parsed = {
+            'extras': extras,
+            'python_versions': python_versions,
+            **settings,
+        }
+        format_and_print_metadata(metadata, extras, python_versions)
+        if len({str(t.metadata.version) for t in targets.values()}) > 1:
+            shown = ', '.join(
+                f'{version}: {target.metadata.version}'
+                for version, target in targets.items()
+            )
+            log.info(f'The project version differs by Python: {shown}')
+        requirements = {
+            version: target.metadata.requires_dist or []
+            for version, target in targets.items()
+        }
+        environments = {
+            version: target.environment for version, target in targets.items()
+        }
+    else:
+        # Build project metadata
+        metadata = build_project_metadata(args.directory)
+
+        # Parse and validate arguments
+        parsed = parse_and_validate_args(metadata, args, session=session)
+
+        format_and_print_metadata(
+            metadata, parsed['extras'], parsed['python_versions']
+        )
+
+        requirements = metadata.requires_dist or []
+        environments = None
+
+    # Calculate exclude_newer_than if cooldown is enabled
+    exclude_newer_than = None
+    if args.cooldown_days > 0:
+        exclude_newer_than = datetime.now(timezone.utc) - timedelta(
+            days=args.cooldown_days
+        )
+        log.info(
+            f'Dependency cooldown: excluding packages uploaded after {exclude_newer_than.isoformat()}'
+        )
+
+    versions = find_requirements(
+        requirements,
+        python_versions=parsed['python_versions'],
+        session=session,
+        exclude_newer_than=exclude_newer_than,
+        allow_prereleases=args.pre,
+        extras=parsed['extras'],
+        build_sdists=args.build_sdists,
+        project_name=metadata.name,
+        index_urls=index_urls,
+        keyring=args.keyring,
+        environments=environments,
+    )
+
+    write_requirements_to_file(
+        versions,
+        parsed['python_versions'],
+        parsed['output_path'],
+        header=parsed['header'],
+    )
+
+
+def image_template(value):
+    """argparse type for --docker-image, which must contain {version}."""
+    if '{version}' not in value:
+        raise ArgumentTypeError(
+            f'must contain {{version}}, e.g. {DEFAULT_IMAGE}, got {value!r}'
+        )
+    return value
+
+
+def parse_args(args=None):
+    """Parse and check the command line, args defaults to sys.argv's."""
     parser = ArgumentParser(
         description='Extract project requirements, resolve dependencies, and manage requirements.txt'
     )
@@ -566,20 +786,10 @@ def main():  # pragma: no cover
         default='requirements.txt',
         help='Output filename or path for requirements (default: requirements.txt). If just a filename, will be placed in --directory; if a path, will be used as-is.',
     )
-    level_map = {
-        'DEBUG': DEBUG,
-        'INFO': INFO,
-        'WARNING': WARNING,
-        'ERROR': ERROR,
-        'debug': DEBUG,
-        'info': INFO,
-        'warning': WARNING,
-        'error': ERROR,
-    }
     parser.add_argument(
         '--level',
         default='WARNING',
-        choices=sorted(level_map.keys()),
+        choices=sorted(LEVELS.keys()),
         help='Logging level (default: WARNING)',
     )
     parser.add_argument(
@@ -635,12 +845,51 @@ def main():  # pragma: no cover
         default=False,
         help="Allow proviso to run a package's build backend to learn its dependencies when neither the index nor the sdist provides usable metadata. The build runs under the Python running proviso, not the target Python, and executes the package's build code.",
     )
+    parser.add_argument(
+        '--docker',
+        action='store_true',
+        default=False,
+        help='Run each target Python in a container from an official python image, with docker or podman, to learn its marker environment and wheel tags and to build the project\'s metadata. Resolution, index access and credentials stay on the host. See the README.',
+    )
+    parser.add_argument(
+        '--docker-command',
+        default=None,
+        help='Container engine executable for --docker. Default: the first of docker and podman that is on the PATH and answers "version".',
+    )
+    parser.add_argument(
+        '--docker-image',
+        type=image_template,
+        default=None,
+        help=f'Image for each target Python with --docker, {{version}} is replaced by the target\'s version as given. Default: {DEFAULT_IMAGE}, falling back to its -rc-slim variant for a pre-release Python.',
+    )
 
-    args = parser.parse_args()
+    parsed = parser.parse_args(args)
+
+    if not parsed.docker:
+        for option, value in (
+            ('--docker-command', parsed.docker_command),
+            ('--docker-image', parsed.docker_image),
+        ):
+            if value is not None:
+                parser.error(f'{option} requires --docker')
+    else:
+        if parsed.build_sdists:
+            parser.error(
+                '--build-sdists is not supported with --docker yet, it would '
+                'build sdists on the host'
+            )
+        if parsed.docker_image is None:
+            parsed.docker_image = DEFAULT_IMAGE
+
+    return parsed
+
+
+def main():  # pragma: no cover
+    args = parse_args()
 
     # Configure logging
     basicConfig(
-        level=level_map.get(args.level, WARNING),
+        level=LEVELS.get(args.level, WARNING),
         format='%(asctime)s [%(levelname)-8s] %(message)s',
         datefmt='%Y-%m-%dT%H:%M:%S',
     )
@@ -666,47 +915,7 @@ def main():  # pragma: no cover
 
     # Create shared caching client for all HTTP requests
     with session:
-        # Build project metadata
-        metadata = build_project_metadata(args.directory)
-
-        # Parse and validate arguments
-        parsed = parse_and_validate_args(metadata, args, session=session)
-
-        format_and_print_metadata(
-            metadata, parsed['extras'], parsed['python_versions']
-        )
-
-        requirements = metadata.requires_dist or []
-
-        # Calculate exclude_newer_than if cooldown is enabled
-        exclude_newer_than = None
-        if args.cooldown_days > 0:
-            exclude_newer_than = datetime.now(timezone.utc) - timedelta(
-                days=args.cooldown_days
-            )
-            log.info(
-                f'Dependency cooldown: excluding packages uploaded after {exclude_newer_than.isoformat()}'
-            )
-
-        versions = find_requirements(
-            requirements,
-            python_versions=parsed['python_versions'],
-            session=session,
-            exclude_newer_than=exclude_newer_than,
-            allow_prereleases=args.pre,
-            extras=parsed['extras'],
-            build_sdists=args.build_sdists,
-            project_name=metadata.name,
-            index_urls=index_urls,
-            keyring=args.keyring,
-        )
-
-        write_requirements_to_file(
-            versions,
-            parsed['python_versions'],
-            parsed['output_path'],
-            header=parsed['header'],
-        )
+        resolve_and_write(args, session, index_urls)
 
 
 if __name__ == '__main__':  # pragma: no cover
