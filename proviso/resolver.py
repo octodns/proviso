@@ -106,7 +106,7 @@ def marker_applies(marker, environment, series=None, extra=''):
     environment supplies the values that don't depend on the target Python,
     such as the platform. With a series the marker applies when it's true for
     any release in it. Without one the marker is evaluated against
-    environment as is, which is the running interpreter's.
+    environment as is.
     """
     if series is None:
         return marker.evaluate(dict(environment, extra=extra))
@@ -307,14 +307,10 @@ class PyPIProvider(AbstractProvider):
         index_requires_dist_cache=None,
         environment=None,
     ):
-        if (
-            environment is not None
-            and environment.tags is not None
-            and not python_version
-        ):
-            raise ValueError(
-                'An environment with wheel tags needs a python_version'
-            )
+        # Without a python_version, Requires-Python and wheel tags would
+        # follow the running interpreter while markers followed the target
+        if environment is not None and not python_version:
+            raise ValueError('An environment needs a python_version')
         self.session = session
         # When True, an sdist's build backend may be run to learn its
         # dependencies.  When False that raises MetadataUnavailableError
@@ -1084,8 +1080,9 @@ class Resolver:
             environment: Optional TargetEnvironment with the target's marker
                           environment and, optionally, its wheel tags. They
                           are used in place of the running interpreter's.
-                          Wheel tags need a python_version. Defaults to None,
-                          which uses the running interpreter's.
+                          It needs a python_version, which still supplies
+                          the Python version values. Defaults to None, which
+                          uses the running interpreter's.
 
         Returns:
             Dict mapping package names to metadata dicts with 'version'

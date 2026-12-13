@@ -4448,17 +4448,17 @@ class TestTargetEnvironment(TestCase):
             names = [r.name for r in provider.get_dependencies(candidate)]
         self.assertEqual(['win'], names)
 
-    def test_tags_need_python_version(self):
-        with self.assertRaises(ValueError) as cm:
-            PyPIProvider(
-                None, [], environment=self._environment(['py3-none-any'])
+    def test_environment_needs_python_version(self):
+        # With or without wheel tags
+        for environment in (
+            self._environment(),
+            self._environment(['py3-none-any']),
+        ):
+            with self.assertRaises(ValueError) as cm:
+                PyPIProvider(None, [], environment=environment)
+            self.assertEqual(
+                'An environment needs a python_version', str(cm.exception)
             )
-        self.assertEqual(
-            'An environment with wheel tags needs a python_version',
-            str(cm.exception),
-        )
-        # Markers alone are fine without one
-        PyPIProvider(None, [], environment=self._environment())
 
     def test_no_tags_derive_from_host(self):
         for environment in (None, self._environment()):
