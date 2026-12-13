@@ -5,7 +5,7 @@ from collections import Counter, namedtuple
 from datetime import datetime, timedelta, timezone
 from inspect import Parameter, signature
 from io import BytesIO
-from os import chmod, stat, symlink
+from os import chmod, stat, symlink, umask
 from pathlib import Path
 from stat import S_IMODE
 from subprocess import CalledProcessError
@@ -2858,6 +2858,10 @@ Requires-Dist: pytest; extra == "test"
                 )
 
     def test_sdist_builder_builds(self):
+        # Under a restrictive umask the unpacked files aren't readable by
+        # others until the provider makes them so; the default 022 would
+        # hide a missing let_others_read
+        self.addCleanup(umask, umask(0o077))
         builder = self._builder('container-dep')
         provider = self._provider(sdist_builder=builder)
         with self.assertLogs('proviso.resolver', level='INFO') as logs:
