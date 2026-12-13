@@ -13,6 +13,7 @@ from proviso.container import (
     DEFAULT_IMAGE,
     ContainerError,
     ContainerTarget,
+    SdistBuilder,
     find_engine,
     image_name,
     metadata_argv,
@@ -22,6 +23,7 @@ from proviso.container import (
     project_metadata,
     pull_image,
     run_engine,
+    sdist_metadata,
 )
 
 ENGINE = '/usr/bin/podman'
@@ -552,6 +554,131 @@ class TestProjectMetadata(TestCase):
                 self.assertIn(expected, str(error))
 
 
+class TestSdistMetadata(TestCase):
+    DIRECTORY = '/tmp/tmpabc/unpacked'
+    WHAT = f'Building the sdist metadata in {IMAGE}'
+
+    def build(self, result):
+        with patch(
+            'proviso.container.run_engine', return_value=result
+        ) as mock_run:
+            try:
+                return sdist_metadata(ENGINE, IMAGE, self.DIRECTORY), mock_run
+            except ContainerError as e:
+                return e, mock_run
+
+    def test_argv(self):
+        """The same isolated build as the project's, of the sdist."""
+        environ = {
+            'PIP_INDEX_URL': 'https://user:secret@example.com/simple/',
+            'HOME': '/home/me',
+        }
+        with patch.dict('os.environ', environ):
+            _, mock_run = self.build((0, json.dumps({}), ''))
+        argv = mock_run.call_args.args[0]
+        self.assertEqual(metadata_argv(ENGINE, IMAGE, self.DIRECTORY), argv)
+        self.assertEqual([ENGINE, 'run'], argv[:2])
+        for option in (
+            '--rm',
+            '--pull=never',
+            '--read-only',
+            '--user',
+            '--cap-drop',
+            'no-new-privileges',
+            'label=disable',
+        ):
+            self.assertIn(option, argv)
+        self.assertEqual('65534:65534', argv[argv.index('--user') + 1])
+        self.assertEqual(
+            f'{self.DIRECTORY}:/src:ro', argv[argv.index('-v') + 1]
+        )
+        self.assertEqual(
+            [IMAGE, 'python', '-I', '-c', source(_container_metadata), '/src'],
+            argv[-6:],
+        )
+        self.assertNotIn('--network', argv)
+        self.assertFalse(any(arg.endswith((':Z', ':z')) for arg in argv))
+        self.assertFalse(any('secret' in arg for arg in argv))
+        self.assertFalse(any('/home/me' in arg for arg in argv))
+
+    def test_success(self):
+        metadata, _ = self.build(
+            (0, metadata_output(name=None, version=None), 'pip says')
+        )
+        self.assertEqual(
+            [Requirement('six'), Requirement('importlib-metadata<5')],
+            metadata.requires_dist,
+        )
+        # Only Requires-Dist is carried over, no name or version is needed
+        self.assertIsNone(metadata.provides_extra)
+
+    def test_without_requirements(self):
+        metadata, _ = self.build((0, json.dumps({'name': 'p'}), ''))
+        self.assertEqual([], metadata.requires_dist)
+
+    def test_build_failed(self):
+        error, _ = self.build((3, '', 'error: subprocess-exited-with-error'))
+        message = str(error)
+        self.assertTrue(
+            message.startswith(f'Failed to build the sdist in {IMAGE}.')
+        )
+        self.assertIn('captured stderr', message)
+        self.assertIn('error: subprocess-exited-with-error', message)
+
+    def test_other_exit_statuses(self):
+        for status, expected in (
+            (4, 'failed with an internal error'),
+            (125, 'the container engine or image reported an error'),
+            (126, "the image can't run python"),
+            (1, 'the container engine exited 1'),
+        ):
+            with self.subTest(status=status):
+                error, _ = self.build((status, '', 'details'))
+                self.assertIsInstance(error, ContainerError)
+                self.assertIn(self.WHAT, str(error))
+                self.assertIn(expected, str(error))
+                self.assertIn('details', str(error))
+
+    def test_invalid_output(self):
+        what = self.WHAT
+        for stdout, expected in (
+            ('not json', f'{what} printed invalid JSON'),
+            ('[]', f"{what} printed JSON that isn't an object"),
+            (
+                json.dumps({'requires_dist': 'six'}),
+                f'{what} returned an invalid requires_dist',
+            ),
+            (
+                json.dumps({'requires_dist': ['six', 1]}),
+                f'{what} returned an invalid requires_dist',
+            ),
+            (
+                json.dumps({'requires_dist': ['six', 'pkg <<5']}),
+                f"{what} returned invalid metadata: 'pkg <<5' is invalid for "
+                "'requires-dist'",
+            ),
+        ):
+            with self.subTest(stdout=stdout):
+                error, _ = self.build((0, stdout, ''))
+                self.assertIsInstance(error, ContainerError)
+                self.assertIn(expected, str(error))
+
+    def test_unmountable_directory(self):
+        with patch('proviso.container.run_engine') as mock_run:
+            with self.assertRaises(ContainerError) as ctx:
+                sdist_metadata(ENGINE, IMAGE, '/tmp/a:b/unpacked')
+        self.assertIn("can't be mounted", str(ctx.exception))
+        mock_run.assert_not_called()
+
+    def test_builder(self):
+        builder = SdistBuilder(ENGINE, IMAGE)
+        with patch(
+            'proviso.container.sdist_metadata', return_value='metadata'
+        ) as mock_build:
+            self.assertEqual('metadata', builder(self.DIRECTORY))
+        mock_build.assert_called_once_with(ENGINE, IMAGE, self.DIRECTORY)
+
+
 class TestPrepareTarget(TestCase):
     def test_prepare_target(self):
         environment = object()
@@ -579,6 +706,10 @@ class TestPrepareTarget(TestCase):
         self.assertEqual('3.12.4', target.full_version)
         self.assertIs(environment, target.environment)
         self.assertIs(metadata, target.metadata)
+        # Sdists are built in the same image
+        self.assertIsInstance(target.sdist_builder, SdistBuilder)
+        self.assertEqual(ENGINE, target.sdist_builder.engine)
+        self.assertEqual(IMAGE, target.sdist_builder.image)
         messages = [c.args[0] for c in mock_log.info.call_args_list]
         self.assertIn(f'Python 3.12: using {ENGINE} with {IMAGE}', messages)
         self.assertIn(f'Python 3.12: {IMAGE} runs Python 3.12.4', messages)

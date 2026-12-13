@@ -203,6 +203,10 @@ containers:
 - A build of your project's metadata under that interpreter, so a `setup.py`
   that checks the Python version reports that Python's dependencies.
 
+With [`--build-sdists`](#packages-without-index-metadata), proviso also
+builds sdists in each target Python's container. See
+[Building sdists in containers](#building-sdists-in-containers).
+
 Resolution, package index access, credentials, and the HTTP cache stay on the
 host. Each target resolves its own dependencies with its own marker values and
 wheel tags. `--extras` accepts an extra that any target provides, and the
@@ -239,7 +243,6 @@ proviso --docker --docker-image registry.example.com/python:{version}-slim
 The image must run `python` with pip. proviso pulls each image before it runs
 it, and checks that the interpreter belongs to the target version. A target
 that's a whole major series, such as `3`, isn't accepted with `--docker`.
-`--build-sdists` can't be combined with `--docker` yet.
 
 ##### What the build container can access
 
@@ -259,6 +262,35 @@ than relabel your project directory.
 Containers reduce what your project's build code can do to the host, but they
 don't remove it: the containers share the host's kernel, and the build
 container has network access.
+
+##### Building sdists in containers
+
+With `--docker --build-sdists`, when proviso has to run an sdist's build
+backend to learn its dependencies, it runs it in the container of the target
+Python it's resolving for:
+
+```bash
+proviso --docker --build-sdists --python-versions 3.12,3.13
+```
+
+proviso downloads and unpacks the sdist on the host, then builds it in the
+same kind of container as your project's metadata, with the same
+restrictions:
+
+- The unpacked sdist is mounted read-only. proviso lets other users read the
+  unpacked files, inside its private temporary directory only, so the
+  container's user can read them.
+- The build gets the default network, so pip can download the build
+  requirements from PyPI. It gets no index URLs, credentials, or other values
+  from the host's environment.
+- The package's build code runs under the target Python, not the host's, and
+  doesn't run on the host.
+
+Each target Python builds the sdist for itself, and its result is used for
+that target only. A package whose dependencies vary by Python version
+resolves correctly for each target. Metadata that proviso reads from a file
+without building it, such as a wheel's `METADATA`, is still shared by every
+target.
 
 ##### Generating requirements for a Python the host doesn't have
 
@@ -286,11 +318,16 @@ proviso --build-sdists
 Caveats:
 
 - Building executes the package's build code, so only use `--build-sdists` for
-  packages you trust. A warning names each package that's built.
-- The build runs under the Python running proviso, not the target Python, and
-  the result is reused for every target Python version. A package whose
-  dependencies vary by Python version may be resolved incorrectly (see
-  [#53](https://github.com/octodns/proviso/issues/53)).
+  packages you trust.
+- Without `--docker`, the build runs on the host under the Python running
+  proviso, not the target Python, and the result is reused for every target
+  Python version. A package whose dependencies vary by Python version may be
+  resolved incorrectly (see
+  [#53](https://github.com/octodns/proviso/issues/53)). A warning names each
+  package that's built this way.
+- With `--docker`, each target Python builds the sdist in its own container,
+  which resolves #53. See
+  [Building sdists in containers](#building-sdists-in-containers).
 
 #### Direct references
 
@@ -385,11 +422,13 @@ options:
   --pre                 Include pre-release versions for all packages. By default, pre-releases are only used for a
                         package whose specifier names one (e.g. "foo>=2.0b1").
   --build-sdists        Allow proviso to run a package's build backend to learn its dependencies when neither the index
-                        nor the sdist provides usable metadata. The build runs under the Python running proviso, not the
-                        target Python, and executes the package's build code.
+                        nor the sdist provides usable metadata. This executes the package's build code. The build runs
+                        under the Python running proviso, not the target Python, unless you also pass --docker, which runs
+                        it in each target Python's container.
   --docker              Run each target Python in a container from an official python image, with docker or podman, to
-                        learn its marker environment and wheel tags and to build the project's metadata. Resolution, index
-                        access and credentials stay on the host. See the README.
+                        learn its marker environment and wheel tags and to build the project's metadata, and any sdists
+                        that --build-sdists allows. Resolution, index access and credentials stay on the host. See the
+                        README.
   --docker-command DOCKER_COMMAND
                         Container engine executable for --docker. Default: the first of docker and podman that is on the
                         PATH and answers "version".
@@ -408,7 +447,7 @@ options:
 - **Automatic Python version detection**: Uses endoflife.date API to determine currently active Python versions
 - **Extras support**: Include optional dependency groups (dev, test, etc.) from your setup.py or pyproject.toml
 - **Persistent HTTP cache**: Caches PyPI requests in the per-user cache directory between runs, following HTTP caching headers; `--no-cache` turns it off
-- **Container targets**: With `--docker`, probes each target Python and builds the project's metadata in a container from an official `python` image, so the output doesn't depend on the host's interpreter
+- **Container targets**: With `--docker`, probes each target Python and builds the project's metadata, and any sdists `--build-sdists` allows, in a container from an official `python` image, so the output doesn't depend on the host's interpreter
 - **Flexible output**: Generate requirements files with custom names and locations
 
 ### Development

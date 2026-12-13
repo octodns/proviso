@@ -5,7 +5,9 @@ from collections import Counter, namedtuple
 from datetime import datetime, timedelta, timezone
 from inspect import Parameter, signature
 from io import BytesIO
+from os import chmod, stat, symlink
 from pathlib import Path
+from stat import S_IMODE
 from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -24,6 +26,7 @@ from unearth.auth import MultiDomainBasicAuth
 from unearth.errors import UnpackError
 from unearth.fetchers import DEFAULT_SECURE_ORIGINS
 
+from proviso.container import ContainerError
 from proviso.environment import TargetEnvironment
 from proviso.main import _resolution_error_message
 from proviso.resolver import (
@@ -39,6 +42,7 @@ from proviso.resolver import (
     UnsupportedRequirementError,
     filter_requirements,
     is_exact_pin,
+    let_others_read,
     make_identifier,
     redact_requirement,
     split_identifier,
@@ -2443,14 +2447,44 @@ Requires-Dist: pytest; extra == "test"
                 tf.addfile(info, BytesIO(data))
         return path
 
-    def _provider(self, cache=None, build_sdists=True):
+    def _provider(
+        self, cache=None, build_sdists=True, sdist_builder=None, version='3.12'
+    ):
         return PyPIProvider(
             None,
             [],
-            python_version='3.12',
+            python_version=version,
             file_requires_dist_cache=cache,
             build_sdists=build_sdists,
+            sdist_builder=sdist_builder,
         )
+
+    @staticmethod
+    def _builder(*requires_dist):
+        """An sdist_builder returning requires_dist.
+
+        Its modes attribute records, for each call, the other users' mode
+        bits of everything in the directory it got, keyed by relative path.
+        """
+        metadata = Metadata.from_raw(
+            {'requires_dist': list(requires_dist)}, validate=False
+        )
+
+        def build(source_dir):
+            builder.modes.append(
+                {
+                    path.relative_to(source_dir).as_posix(): S_IMODE(
+                        stat(path).st_mode
+                    )
+                    & 0o007
+                    for path in (source_dir, *source_dir.rglob('*'))
+                }
+            )
+            return metadata
+
+        builder = MagicMock(side_effect=build)
+        builder.modes = []
+        return builder
 
     def _candidate(self, path):
         package = MagicMock()
@@ -2823,6 +2857,160 @@ Requires-Dist: pytest; extra == "test"
                     expected, mock_provider.call_args.kwargs['build_sdists']
                 )
 
+    def test_sdist_builder_builds(self):
+        builder = self._builder('container-dep')
+        provider = self._provider(sdist_builder=builder)
+        with self.assertLogs('proviso.resolver', level='INFO') as logs:
+            result = self._dependencies(self._sdist(), provider)
+        self.assertEqual([Requirement('container-dep')], result)
+        self.mock_build.assert_not_called()
+        builder.assert_called_once()
+        # It gets the unpacked sdist, readable by others, which is cleaned
+        # up afterwards
+        source_dir = builder.call_args.args[0]
+        self.assertEqual('unpacked', source_dir.name)
+        self.assertFalse(source_dir.exists())
+        self.assertEqual({'.': 0o005, 'setup.py': 0o004}, builder.modes[0])
+        # Not the host build's warning
+        self.assertFalse([r for r in logs.records if r.levelname == 'WARNING'])
+        self.assertIn(
+            'Metadata for foo==1.0 was built for this target Python and is '
+            'used for it alone',
+            [r.getMessage() for r in logs.records],
+        )
+
+    def test_sdist_builder_results_per_target(self):
+        path = self._sdist()
+        url = Link.from_path(path).url
+        cache = {}
+        builders = [self._builder('old-dep'), self._builder('new-dep')]
+        providers = [
+            self._provider(cache, sdist_builder=builders[0], version='3.9'),
+            self._provider(cache, sdist_builder=builders[1], version='3.14'),
+        ]
+        with patch.object(
+            PackageFinder,
+            'download_and_unpack',
+            autospec=True,
+            side_effect=PackageFinder.download_and_unpack,
+        ) as mock_download:
+            results = [self._dependencies(path, p) for p in providers]
+            # Within a target the build is reused, e.g. by an extras
+            # candidate
+            extras = Candidate(
+                'foo', Version('1.0'), extras={'test'}, package=MagicMock()
+            )
+            providers[0].get_dependencies(extras)
+        self.assertEqual(
+            [[Requirement('old-dep')], [Requirement('new-dep')]], results
+        )
+        builders[0].assert_called_once()
+        builders[1].assert_called_once()
+        # Each target downloads and builds the sdist itself
+        self.assertEqual(2, mock_download.call_count)
+        self.assertNotIn(url, cache)
+        self.mock_build.assert_not_called()
+
+    def test_sdist_builder_metadata_read_is_shared(self):
+        """What's read from a file is still shared by every target."""
+        for path in (
+            self._sdist(self._metadata(version='2.2')),
+            self._wheel(self._metadata(version='2.1')),
+        ):
+            with self.subTest(path=path.name):
+                cache = {}
+                builders = [self._builder('x'), self._builder('y')]
+                with patch.object(
+                    PackageFinder,
+                    'download_and_unpack',
+                    autospec=True,
+                    side_effect=PackageFinder.download_and_unpack,
+                ) as mock_download:
+                    for builder in builders:
+                        provider = self._provider(cache, sdist_builder=builder)
+                        self.assertEqual(
+                            [Requirement('six')],
+                            self._dependencies(path, provider),
+                        )
+                mock_download.assert_called_once()
+                builders[0].assert_not_called()
+                builders[1].assert_not_called()
+                self.assertEqual(
+                    {
+                        Link.from_path(path).url: [
+                            Requirement('six'),
+                            Requirement('pytest; extra == "test"'),
+                        ]
+                    },
+                    cache,
+                )
+
+    def test_sdist_builder_without_build_sdists(self):
+        builder = self._builder('x')
+        provider = self._provider(build_sdists=False, sdist_builder=builder)
+        with self.assertRaises(MetadataUnavailableError) as ctx:
+            self._dependencies(self._sdist(), provider)
+        self.assertIn('--build-sdists', str(ctx.exception))
+        builder.assert_not_called()
+        self.mock_build.assert_not_called()
+
+    def test_sdist_builder_failure(self):
+        path = self._sdist()
+        cache = {}
+        failing = MagicMock(
+            side_effect=ContainerError(
+                'Failed to build the sdist in python:3.9-slim.\n\n'
+                'captured stderr:\nerror: subprocess-exited-with-error'
+            )
+        )
+        provider = self._provider(cache, sdist_builder=failing)
+        with self.assertRaises(MetadataUnavailableError) as ctx:
+            self._dependencies(path, provider)
+        self.assertEqual('foo', ctx.exception.name)
+        self.assertEqual(Version('1.0'), ctx.exception.version)
+        message = str(ctx.exception)
+        self.assertIn('foo==1.0', message)
+        self.assertIn(
+            'building foo-1.0.tar.gz failed: Failed to build the sdist in '
+            'python:3.9-slim.',
+            message,
+        )
+        self.assertIn('error: subprocess-exited-with-error', message)
+        # Nothing is cached, another target builds it for itself
+        self.assertEqual({}, cache)
+        other = self._builder('other-dep')
+        self.assertEqual(
+            [Requirement('other-dep')],
+            self._dependencies(
+                path, self._provider(cache, sdist_builder=other)
+            ),
+        )
+
+    def test_sdist_builder_invalid_requires_dist(self):
+        cache = {}
+        provider = self._provider(
+            cache, sdist_builder=self._builder('six>=1.*.3')
+        )
+        with self.assertRaises(MetadataUnavailableError) as ctx:
+            self._dependencies(self._sdist(), provider)
+        self.assertIn("'six>=1.*.3' is invalid", str(ctx.exception))
+        self.assertEqual({}, cache)
+
+    def test_resolve_passes_sdist_builder_to_provider(self):
+        resolver = Resolver(session=MagicMock())
+        builder = object()
+        for kwargs, expected in (
+            ({}, None),
+            ({'sdist_builder': builder}, builder),
+        ):
+            with patch('proviso.resolver.PyPIProvider') as mock_provider:
+                with patch('proviso.resolver.ResolveLibResolver') as mock_rl:
+                    mock_rl.return_value.resolve.return_value.mapping = {}
+                    resolver.resolve([Requirement('foo')], **kwargs)
+                self.assertIs(
+                    expected, mock_provider.call_args.kwargs['sdist_builder']
+                )
+
     def test_dist_info_link_does_not_download(self):
         session = MagicMock()
         session.get.return_value.text = self._metadata()
@@ -2841,6 +3029,51 @@ Requires-Dist: pytest; extra == "test"
         mock_dl.assert_not_called()
         self.mock_build.assert_not_called()
         self.assertEqual({}, provider._file_requires_dist_cache)
+
+
+class TestLetOthersRead(TestCase):
+    def test_modes(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            root = tmp / 'unpacked'
+            (root / 'pkg' / 'sub').mkdir(parents=True)
+            files = {
+                root / 'setup.py': 0o600,
+                root / 'pkg' / 'configure': 0o700,
+                root / 'pkg' / 'sub' / 'data': 0o640,
+            }
+            for path, mode in files.items():
+                path.write_text('x')
+                chmod(path, mode)
+            for directory in (root / 'pkg' / 'sub', root / 'pkg', root):
+                chmod(directory, 0o700)
+            # Outside the tree, and symlinks in it that point there
+            outside = tmp / 'outside'
+            outside.mkdir()
+            (outside / 'secret').write_text('x')
+            chmod(outside / 'secret', 0o600)
+            chmod(outside, 0o700)
+            symlink(outside / 'secret', root / 'link-to-file')
+            symlink(outside, root / 'pkg' / 'link-to-dir')
+            chmod(tmp, 0o700)
+
+            let_others_read(root)
+
+            def mode(path):
+                return S_IMODE(stat(path, follow_symlinks=False).st_mode)
+
+            self.assertEqual(0o705, mode(root))
+            self.assertEqual(0o705, mode(root / 'pkg'))
+            self.assertEqual(0o705, mode(root / 'pkg' / 'sub'))
+            self.assertEqual(0o604, mode(root / 'setup.py'))
+            self.assertEqual(0o704, mode(root / 'pkg' / 'configure'))
+            self.assertEqual(0o644, mode(root / 'pkg' / 'sub' / 'data'))
+            # Nothing outside the tree changed, links weren't followed
+            self.assertEqual(0o700, mode(tmp))
+            self.assertEqual(0o700, mode(outside))
+            self.assertEqual(0o600, mode(outside / 'secret'))
+            self.assertTrue((root / 'link-to-file').is_symlink())
+            self.assertTrue((root / 'pkg' / 'link-to-dir').is_symlink())
 
 
 class TestTargetPythonSeries(TestCase):

@@ -360,13 +360,15 @@ def find_requirements(
     index_urls=None,
     keyring=False,
     environments=None,
+    sdist_builders=None,
 ):
     """Resolve the requirements for each target Python.
 
     requirements is either one list of requirements for every target, or a
     dict with each target's own list, keyed by its Python version.
-    environments is an optional dict of each target's TargetEnvironment,
-    keyed the same way, see Resolver.resolve.
+    environments is an optional dict of each target's TargetEnvironment, and
+    sdist_builders of each target's sdist builder, keyed the same way, see
+    Resolver.resolve.
     """
 
     if isinstance(requirements, dict):
@@ -430,6 +432,8 @@ def find_requirements(
         kwargs = {}
         if environments is not None:
             kwargs['environment'] = environments[python_version]
+        if sdist_builders is not None:
+            kwargs['sdist_builder'] = sdist_builders[python_version]
 
         try:
             resolved = resolver.resolve(
@@ -706,6 +710,9 @@ def resolve_and_write(args, session, index_urls):
         environments = {
             version: target.environment for version, target in targets.items()
         }
+        sdist_builders = {
+            version: target.sdist_builder for version, target in targets.items()
+        }
     else:
         # Build project metadata
         metadata = build_project_metadata(args.directory)
@@ -719,6 +726,7 @@ def resolve_and_write(args, session, index_urls):
 
         requirements = metadata.requires_dist or []
         environments = None
+        sdist_builders = None
 
     # Calculate exclude_newer_than if cooldown is enabled
     exclude_newer_than = None
@@ -742,6 +750,7 @@ def resolve_and_write(args, session, index_urls):
         index_urls=index_urls,
         keyring=args.keyring,
         environments=environments,
+        sdist_builders=sdist_builders,
     )
 
     write_requirements_to_file(
@@ -843,13 +852,13 @@ def parse_args(args=None):
         '--build-sdists',
         action='store_true',
         default=False,
-        help="Allow proviso to run a package's build backend to learn its dependencies when neither the index nor the sdist provides usable metadata. The build runs under the Python running proviso, not the target Python, and executes the package's build code.",
+        help="Allow proviso to run a package's build backend to learn its dependencies when neither the index nor the sdist provides usable metadata. This executes the package's build code. The build runs under the Python running proviso, not the target Python, unless you also pass --docker, which runs it in each target Python's container.",
     )
     parser.add_argument(
         '--docker',
         action='store_true',
         default=False,
-        help='Run each target Python in a container from an official python image, with docker or podman, to learn its marker environment and wheel tags and to build the project\'s metadata. Resolution, index access and credentials stay on the host. See the README.',
+        help='Run each target Python in a container from an official python image, with docker or podman, to learn its marker environment and wheel tags and to build the project\'s metadata, and any sdists that --build-sdists allows. Resolution, index access and credentials stay on the host. See the README.',
     )
     parser.add_argument(
         '--docker-command',
@@ -872,14 +881,8 @@ def parse_args(args=None):
         ):
             if value is not None:
                 parser.error(f'{option} requires --docker')
-    else:
-        if parsed.build_sdists:
-            parser.error(
-                '--build-sdists is not supported with --docker yet, it would '
-                'build sdists on the host'
-            )
-        if parsed.docker_image is None:
-            parsed.docker_image = DEFAULT_IMAGE
+    elif parsed.docker_image is None:
+        parsed.docker_image = DEFAULT_IMAGE
 
     return parsed
 

@@ -2,14 +2,14 @@
 #
 #
 
-"""Probe target Pythons and build the project's metadata in containers.
+"""Probe target Pythons and build metadata in containers.
 
 Each target Python runs in a container from an official ``python`` image,
 using docker or podman. The probe reports the interpreter's marker
-environment and wheel tags; the metadata build runs the project's build
-backend under that interpreter. Index access, credentials and the HTTP cache
-stay on the host. Everything a container returns is treated as untrusted
-input.
+environment and wheel tags; a metadata build runs the build backend of the
+project, or of a dependency's sdist, under that interpreter. Index access,
+credentials and the HTTP cache stay on the host. Everything a container
+returns is treated as untrusted input.
 """
 
 import json
@@ -52,7 +52,7 @@ RUN_OPTIONS = (
     'no-new-privileges',
 )
 
-# The metadata build's environment, nothing comes from the host's
+# A metadata build's environment, nothing comes from the host's
 BUILD_ENVIRONMENT = (
     'HOME=/tmp',
     'PIP_NO_CACHE_DIR=1',
@@ -61,7 +61,7 @@ BUILD_ENVIRONMENT = (
     'PYTHONDONTWRITEBYTECODE=1',
 )
 
-# Where the project is mounted in the build container
+# Where the project, or sdist, is mounted in the build container
 SOURCE_MOUNT = '/src'
 
 # The in-container scripts' exit statuses, see _container_probe and
@@ -290,18 +290,19 @@ def probe(engine, image, version):
 
 
 def metadata_argv(engine, image, directory):
-    """Return the metadata build's command line.
+    """Return a metadata build's command line.
 
-    The project directory is mounted read-only. The container gets the
-    default network, pip fetches the build requirements, but nothing from
-    the host's environment. :Z or :z would relabel the user's directory, so
-    SELinux separation is disabled for this container instead.
+    The project, or unpacked sdist, directory is mounted read-only. The
+    container gets the default network, pip fetches the build requirements,
+    but nothing from the host's environment. :Z or :z would relabel the
+    user's directory, so SELinux separation is disabled for this container
+    instead.
     """
     directory = abspath(directory)
     if ':' in directory or ',' in directory:
         raise ContainerError(
-            f"The project directory {directory} can't be mounted into a "
-            'container, its path contains a : or ,'
+            f"The directory {directory} can't be mounted into a container, "
+            'its path contains a : or ,'
         )
     environment = []
     for value in BUILD_ENVIRONMENT:
@@ -326,27 +327,23 @@ def metadata_argv(engine, image, directory):
     ]
 
 
-def project_metadata(engine, image, directory):
-    """Build the project's metadata in image, return a Metadata.
+def _build_metadata(engine, image, directory, what, failed, strings, lists):
+    """Build directory's metadata in image, return a Metadata.
 
-    Only what proviso uses is carried over: name, version, Requires-Dist and
-    Provides-Extra, parsed leniently.
+    Only the fields named in strings, which must be non-empty, and lists are
+    carried over, parsed leniently. what names the build in messages, failed
+    describes the build's own failure.
     """
-    what = f'Building the project metadata in {image}'
-    stdout = _run_script(
-        metadata_argv(engine, image, directory),
-        what,
-        f'Failed to build project in {image}.',
-    )
+    stdout = _run_script(metadata_argv(engine, image, directory), what, failed)
     data = _parse_json_object(stdout, what)
 
     raw = {}
-    for key in ('name', 'version'):
+    for key in strings:
         value = data.get(key)
         if not isinstance(value, str) or not value:
             raise ContainerError(f'{what} returned an invalid {key}')
         raw[key] = value
-    for key in ('requires_dist', 'provides_extra'):
+    for key in lists:
         value = data.get(key, [])
         if not _is_str_list(value):
             raise ContainerError(f'{what} returned an invalid {key}')
@@ -355,24 +352,75 @@ def project_metadata(engine, image, directory):
     metadata = Metadata.from_raw(raw, validate=False)
     try:
         # Parsed on first access, so do it here where errors are reported
-        metadata.name
-        metadata.version
-        metadata.requires_dist
-        metadata.provides_extra
+        for key in (*strings, *lists):
+            getattr(metadata, key)
     except ValueError as e:
         raise ContainerError(f'{what} returned invalid metadata: {e}') from None
     return metadata
 
 
+def project_metadata(engine, image, directory):
+    """Build the project's metadata in image, return a Metadata.
+
+    Only what proviso uses is carried over: name, version, Requires-Dist and
+    Provides-Extra, parsed leniently.
+    """
+    return _build_metadata(
+        engine,
+        image,
+        directory,
+        f'Building the project metadata in {image}',
+        f'Failed to build project in {image}.',
+        ('name', 'version'),
+        ('requires_dist', 'provides_extra'),
+    )
+
+
+def sdist_metadata(engine, image, directory):
+    """Build an unpacked sdist's metadata in image, return a Metadata.
+
+    Only Requires-Dist is carried over, parsed leniently. directory must be
+    readable by the container's user, see RUN_OPTIONS.
+    """
+    log.info(f'Building the sdist in {image}')
+    return _build_metadata(
+        engine,
+        image,
+        directory,
+        f'Building the sdist metadata in {image}',
+        f'Failed to build the sdist in {image}.',
+        (),
+        ('requires_dist',),
+    )
+
+
+class SdistBuilder:
+    """Builds unpacked sdists in one target's image, see sdist_metadata.
+
+    Called with an sdist's directory, for Resolver.resolve's sdist_builder.
+    """
+
+    def __init__(self, engine, image):
+        self.engine = engine
+        self.image = image
+
+    def __call__(self, directory):
+        return sdist_metadata(self.engine, self.image, directory)
+
+
 class ContainerTarget:
     """What a target Python's container reported."""
 
-    def __init__(self, version, image, release, environment, metadata):
+    def __init__(
+        self, version, image, release, environment, metadata, sdist_builder=None
+    ):
         self.version = version
         self.image = image
         self.release = release
         self.environment = environment
         self.metadata = metadata
+        # Builds sdists in this target's image, see SdistBuilder
+        self.sdist_builder = sdist_builder
 
     @property
     def full_version(self):
@@ -392,4 +440,11 @@ def prepare_target(engine, template, version, directory):
     log.info(f'Python {version}: {image} runs Python {full_version}')
     log.info(f'Python {version}: building the project metadata in {image}')
     metadata = project_metadata(engine, image, directory)
-    return ContainerTarget(version, image, release, environment, metadata)
+    return ContainerTarget(
+        version,
+        image,
+        release,
+        environment,
+        metadata,
+        sdist_builder=SdistBuilder(engine, image),
+    )
