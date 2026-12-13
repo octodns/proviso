@@ -366,8 +366,9 @@ class PyPIProvider(AbstractProvider):
         # finder doesn't get it as unearth would apply it to each file.
         self.exclude_newer_than = exclude_newer_than
 
-        # Markers are evaluated for the target series on top of the running
-        # interpreter's environment, which is the same for every call
+        # Markers are evaluated for the target series on top of this
+        # environment, the running interpreter's unless one is given.  It's
+        # the same for every call
         self._environment = (
             default_environment()
             if environment is None
