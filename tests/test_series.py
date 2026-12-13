@@ -7,6 +7,7 @@ from unittest.mock import patch
 import httpx2
 from packaging.markers import Marker, default_environment
 from packaging.specifiers import SpecifierSet
+from packaging.tags import Tag
 from packaging.version import Version
 from unearth import PackageFinder, TargetPython
 from unearth.collector import (
@@ -22,6 +23,7 @@ from proviso.series import (
     PythonSeries,
     SeriesEvaluator,
     SeriesPackageFinder,
+    TagsTargetPython,
 )
 
 HOST = {
@@ -497,6 +499,40 @@ class TestSeriesEvaluatorWheelTags(TestCase):
         self.assertTrue(
             self._compatible(evaluator, 'foo-1.0-cp27-cp27m-win32.whl')
         )
+
+
+class TestTagsTargetPython(TestCase):
+    TAGS = [
+        Tag('cp312', 'cp312', 'musllinux_1_2_x86_64'),
+        Tag('py3', 'none', 'any'),
+    ]
+
+    def test_supported_tags(self):
+        target = TagsTargetPython(self.TAGS, py_ver=(3, 12))
+        self.assertEqual((3, 12), target.py_ver)
+        self.assertEqual(self.TAGS, target.supported_tags())
+        # A copy, so a caller can't change the target's tags
+        target.supported_tags().clear()
+        self.assertEqual(self.TAGS, target.supported_tags())
+
+    def test_both_unearth_consumers_use_the_tags(self):
+        finder = SeriesPackageFinder(
+            session=None,
+            index_urls=[],
+            target_python=TagsTargetPython(self.TAGS, py_ver=(3, 12)),
+        )
+        # The order, for sorting files
+        self.assertEqual(
+            {self.TAGS[0]: 0, self.TAGS[1]: 1}, finder._tag_priorities
+        )
+        # The set, for accepting files
+        evaluator = finder.build_evaluator('foo')
+        self.assertEqual(frozenset(self.TAGS), evaluator.supported_tags)
+        evaluator.check_wheel_tags('foo-1.0-py3-none-any.whl')
+        with self.assertRaises(LinkMismatchError):
+            evaluator.check_wheel_tags(
+                'foo-1.0-cp312-cp312-manylinux_2_17_x86_64.whl'
+            )
 
 
 class TestSeriesPackageFinder(TestCase):

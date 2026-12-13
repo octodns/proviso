@@ -19,11 +19,12 @@ from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 from resolvelib import ResolutionImpossible
-from unearth import Link, PackageFinder
+from unearth import Link, PackageFinder, TargetPython
 from unearth.auth import MultiDomainBasicAuth
 from unearth.errors import UnpackError
 from unearth.fetchers import DEFAULT_SECURE_ORIGINS
 
+from proviso.environment import TargetEnvironment
 from proviso.main import _resolution_error_message
 from proviso.resolver import (
     _CONFLICT_PRIORITY_THRESHOLD,
@@ -42,6 +43,7 @@ from proviso.resolver import (
     redact_requirement,
     split_identifier,
 )
+from proviso.series import TagsTargetPython
 from proviso.utils import redact_urls
 
 # Lightweight stand-in for resolvelib's RequirementInformation namedtuple.
@@ -4359,3 +4361,204 @@ class TestSharedAcrossPythonVersions(TestCase):
                 )['app'],
             )
         self.assertEqual(1, session.requested.count(f'{self.INDEX}app/'))
+
+
+class TestTargetEnvironment(TestCase):
+    """A target's markers and wheel tags replace the running interpreter's."""
+
+    MARKERS = {
+        'implementation_name': 'pypy',
+        'implementation_version': '3.12.0',
+        'os_name': 'nt',
+        'platform_machine': 'ARM64',
+        'platform_python_implementation': 'PyPy',
+        'platform_release': '',
+        'platform_system': 'Windows',
+        'platform_version': '',
+        'python_full_version': '3.12.0',
+        'python_version': '3.12',
+        'sys_platform': 'win32',
+    }
+    INDEX = 'https://pypi.org/simple/'
+
+    def _environment(self, tags=None):
+        return TargetEnvironment(self.MARKERS, tags)
+
+    def test_filter_requirements(self):
+        requirements = [
+            Requirement(r)
+            for r in (
+                'win; sys_platform == "win32"',
+                'linux; sys_platform == "linux"',
+                'arm; platform_machine == "ARM64"',
+                'x86; platform_machine == "x86_64"',
+                'pypy; implementation_name == "pypy"',
+                'cpython; implementation_name == "cpython"',
+                'plain',
+            )
+        ]
+        with patch('proviso.resolver.default_environment') as de:
+            de.side_effect = AssertionError('host consulted')
+            names = [
+                r.name
+                for r in filter_requirements(
+                    requirements,
+                    python_version='3.12',
+                    environment=self._environment(),
+                )
+            ]
+            de.assert_not_called()
+        self.assertEqual(['win', 'arm', 'pypy', 'plain'], names)
+
+    def test_filter_requirements_default(self):
+        with patch('proviso.resolver.default_environment') as de:
+            de.return_value = dict(self.MARKERS, sys_platform='linux')
+            names = [
+                r.name
+                for r in filter_requirements(
+                    [
+                        Requirement('win; sys_platform == "win32"'),
+                        Requirement('linux; sys_platform == "linux"'),
+                    ]
+                )
+            ]
+        self.assertEqual(['linux'], names)
+
+    def test_get_dependencies_markers(self):
+        session = MagicMock()
+        response = MagicMock()
+        response.text = (
+            'Metadata-Version: 2.1\nName: pkg\nVersion: 1.0\n'
+            'Requires-Dist: win; sys_platform == "win32"\n'
+            'Requires-Dist: linux; sys_platform == "linux"\n'
+        )
+        session.get.return_value = response
+        package = MagicMock()
+        package.link.dist_info_link.url = 'https://pypi/pkg/1.0'
+        candidate = Candidate('pkg', Version('1.0'), package=package)
+        with patch('proviso.resolver.default_environment') as de:
+            de.side_effect = AssertionError('host consulted')
+            with patch('proviso.resolver.SeriesPackageFinder'):
+                provider = PyPIProvider(
+                    session,
+                    [self.INDEX],
+                    '3.12',
+                    environment=self._environment(),
+                )
+            names = [r.name for r in provider.get_dependencies(candidate)]
+        self.assertEqual(['win'], names)
+
+    def test_tags_need_python_version(self):
+        with self.assertRaises(ValueError) as cm:
+            PyPIProvider(
+                None, [], environment=self._environment(['py3-none-any'])
+            )
+        self.assertEqual(
+            'An environment with wheel tags needs a python_version',
+            str(cm.exception),
+        )
+        # Markers alone are fine without one
+        PyPIProvider(None, [], environment=self._environment())
+
+    def test_no_tags_derive_from_host(self):
+        for environment in (None, self._environment()):
+            finder = PyPIProvider(
+                None, [], '3.12', environment=environment
+            ).finder
+            self.assertNotIsInstance(finder.target_python, TagsTargetPython)
+            self.assertEqual(
+                TargetPython(py_ver=(3, 12)).supported_tags(),
+                finder.target_python.supported_tags(),
+            )
+
+    def _finder(self, files, tags):
+        index = FakeIndex({'foo': files})
+        provider = PyPIProvider(
+            index, [self.INDEX], '3.12', environment=self._environment(tags)
+        )
+        return provider.finder
+
+    @staticmethod
+    def _platform_files(*platforms):
+        filenames = [f'foo-1.0-cp312-cp312-{p}.whl' for p in platforms]
+        return [
+            {
+                'filename': filename,
+                'url': f'https://files.example.com/{filename}',
+                'hashes': {},
+            }
+            for filename in filenames
+        ]
+
+    def test_tags_accept_and_reject(self):
+        finder = self._finder(
+            [
+                index_file('foo', '1.0', tag='py3'),
+                index_file('foo', '2.0', tag='cp312'),
+            ],
+            ['cp312-none-any'],
+        )
+        self.assertEqual(
+            (3, 12), finder.target_python.py_ver, 'Requires-Python still works'
+        )
+        # py3 is compatible with the host but not in the injected tags
+        self.assertEqual(
+            ['foo-2.0-cp312-none-any.whl'],
+            [p.link.filename for p in finder.find_all('foo')],
+        )
+
+    def test_tags_only_injected_accepted(self):
+        files = self._platform_files(
+            'manylinux_2_17_x86_64', 'musllinux_1_2_x86_64'
+        )
+        finder = self._finder(files, ['cp312-cp312-musllinux_1_2_x86_64'])
+        self.assertEqual(
+            ['foo-1.0-cp312-cp312-musllinux_1_2_x86_64.whl'],
+            [p.link.filename for p in finder.find_all('foo')],
+        )
+
+    def test_tags_order_decides_preference(self):
+        files = self._platform_files(
+            'manylinux_2_17_x86_64', 'musllinux_1_2_x86_64'
+        )
+        order = [
+            'foo-1.0-cp312-cp312-musllinux_1_2_x86_64.whl',
+            'foo-1.0-cp312-cp312-manylinux_2_17_x86_64.whl',
+        ]
+        musl = 'cp312-cp312-musllinux_1_2_x86_64'
+        many = 'cp312-cp312-manylinux_2_17_x86_64'
+        for tags in ([musl, many], [many, musl]):
+            with self.subTest(tags=tags):
+                finder = self._finder(files, tags)
+                expected = order if 'musl' in tags[0] else order[::-1]
+                self.assertEqual(
+                    expected, [p.link.filename for p in finder.find_all('foo')]
+                )
+
+    def test_resolve_passes_environment(self):
+        environment = self._environment(['py3-none-any'])
+        with patch('proviso.resolver.filter_requirements') as fr:
+            fr.return_value = [Requirement('requests')]
+            with patch('proviso.resolver.PyPIProvider') as provider_class:
+                with patch('proviso.resolver.ResolveLibResolver'):
+                    Resolver(session=MagicMock()).resolve(
+                        [Requirement('requests')],
+                        python_version='3.12',
+                        environment=environment,
+                    )
+        self.assertIs(environment, fr.call_args.kwargs['environment'])
+        self.assertIs(
+            environment, provider_class.call_args.kwargs['environment']
+        )
+
+    def test_resolve_end_to_end(self):
+        index = FakeIndex(
+            {'foo': [index_file('foo', '1.0', tag='cp312')]},
+            {('foo', '1.0'): ['bar; sys_platform == "linux"']},
+        )
+        result = Resolver(session=index).resolve(
+            [Requirement('foo')],
+            python_version='3.12',
+            environment=self._environment(['cp312-none-any']),
+        )
+        self.assertEqual(['foo'], list(result))

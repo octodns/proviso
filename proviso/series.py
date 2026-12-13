@@ -10,7 +10,7 @@ from logging import getLogger
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
-from unearth import PackageFinder
+from unearth import PackageFinder, TargetPython
 from unearth.collector import (
     SUPPORTED_CONTENT_TYPES,
     collect_links_from_location,
@@ -238,6 +238,23 @@ class SeriesEvaluator(Evaluator):
             raise LinkMismatchError(
                 f'The wheel tags in {filename} are not compatible'
             )
+
+
+class TagsTargetPython(TargetPython):
+    """unearth TargetPython that supports exactly the wheel tags it's given.
+
+    tags is ordered, most preferred first.  unearth takes both the wheels it
+    accepts and their order from supported_tags, which this returns as is
+    instead of deriving the tags from the running interpreter.  py_ver still
+    drives the Requires-Python checks.
+    """
+
+    def __init__(self, tags, py_ver=None):
+        super().__init__(py_ver=py_ver)
+        self._tags = list(tags)
+
+    def supported_tags(self):
+        return list(self._tags)
 
 
 class _PageNotFound(Exception):

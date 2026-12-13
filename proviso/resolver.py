@@ -25,7 +25,12 @@ from .builder import (
     sdist_pkg_info_metadata,
     wheel_metadata,
 )
-from .series import IndexCache, PythonSeries, SeriesPackageFinder
+from .series import (
+    IndexCache,
+    PythonSeries,
+    SeriesPackageFinder,
+    TagsTargetPython,
+)
 from .utils import CachingClient, redact_urls
 
 log = getLogger('proviso.resolver')
@@ -120,7 +125,11 @@ def is_self_reference(requirement, project_name):
 
 
 def filter_requirements(
-    requirements, python_version=None, extras=(), project_name=None
+    requirements,
+    python_version=None,
+    extras=(),
+    project_name=None,
+    environment=None,
 ):
     """Return the requirements that apply to a target Python and extras.
 
@@ -132,8 +141,13 @@ def filter_requirements(
     ``mypkg[test]``, are left out. When one applies, the extras it names are
     selected too, repeatedly until no more are added, before the rest are
     filtered.
+
+    environment is a TargetEnvironment whose markers are used in place of the
+    running interpreter's.
     """
-    environment = default_environment()
+    environment = (
+        default_environment() if environment is None else environment.markers
+    )
     series = PythonSeries(python_version) if python_version else None
 
     def applies(requirement, extras):
@@ -291,7 +305,16 @@ class PyPIProvider(AbstractProvider):
         project_requirements=(),
         index_cache=None,
         index_requires_dist_cache=None,
+        environment=None,
     ):
+        if (
+            environment is not None
+            and environment.tags is not None
+            and not python_version
+        ):
+            raise ValueError(
+                'An environment with wheel tags needs a python_version'
+            )
         self.session = session
         # When True, an sdist's build backend may be run to learn its
         # dependencies.  When False that raises MetadataUnavailableError
@@ -345,7 +368,11 @@ class PyPIProvider(AbstractProvider):
 
         # Markers are evaluated for the target series on top of the running
         # interpreter's environment, which is the same for every call
-        self._environment = default_environment()
+        self._environment = (
+            default_environment()
+            if environment is None
+            else environment.markers
+        )
 
         # The target Python series, None means the running interpreter
         self.series = PythonSeries(python_version) if python_version else None
@@ -355,7 +382,12 @@ class PyPIProvider(AbstractProvider):
         # SeriesPackageFinder.
         target_python = None
         if self.series:
-            target_python = TargetPython(py_ver=self.series.release)
+            if environment is not None and environment.tags is not None:
+                target_python = TagsTargetPython(
+                    environment.tags, py_ver=self.series.release
+                )
+            else:
+                target_python = TargetPython(py_ver=self.series.release)
 
         # Create PackageFinder with the target Python version.  The Resolver
         # shares index_cache across providers so each index page is fetched
@@ -1016,6 +1048,7 @@ class Resolver:
         extras=(),
         build_sdists=False,
         project_name=None,
+        environment=None,
     ):
         """Resolve dependencies for the given requirements.
 
@@ -1047,6 +1080,11 @@ class Resolver:
                           itself aren't resolved; the extras they name are
                           selected when they apply. Defaults to None, which
                           treats them like any other requirement.
+            environment: Optional TargetEnvironment with the target's marker
+                          environment and, optionally, its wheel tags. They
+                          are used in place of the running interpreter's.
+                          Wheel tags need a python_version. Defaults to None,
+                          which uses the running interpreter's.
 
         Returns:
             Dict mapping package names to metadata dicts with 'version'
@@ -1062,6 +1100,7 @@ class Resolver:
             python_version=python_version,
             extras=extras,
             project_name=project_name,
+            environment=environment,
         )
         if not requirements:
             return {}
@@ -1087,6 +1126,7 @@ class Resolver:
             project_requirements=requirements,
             index_cache=self._index_cache,
             index_requires_dist_cache=self._index_requires_dist_cache,
+            environment=environment,
         )
         reporter = ConflictReporter(provider)
         resolver = ResolveLibResolver(provider, reporter)
