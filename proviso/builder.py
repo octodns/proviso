@@ -15,9 +15,12 @@ from packaging.version import Version
 # reliable unless they're listed in Dynamic.
 _RELIABLE_PKG_INFO_VERSION = Version('2.2')
 
+# These can hold index credentials, which the build backend has no use for
+_WITHHELD_ENVIRON = frozenset(('PROVISO_INDEX_URL', 'PROVISO_EXTRA_INDEX_URL'))
+
 
 def _runner(cmd, cwd=None, extra_environ=None):
-    env = environ.copy()
+    env = {k: v for k, v in environ.items() if k not in _WITHHELD_ENVIRON}
     if extra_environ is not None:
         env.update(extra_environ)
 
