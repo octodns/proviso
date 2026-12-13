@@ -6,7 +6,7 @@ from ipaddress import ip_address, ip_network
 from itertools import combinations
 from logging import DEBUG, ERROR, INFO, WARNING, basicConfig, getLogger
 from os import getcwd, getenv
-from os.path import abspath, dirname, expanduser, join
+from os.path import abspath, dirname, expanduser, isdir, join
 from sqlite3 import Error as SqliteError
 from sys import argv, exit
 from urllib.parse import urlsplit
@@ -625,9 +625,17 @@ def container_targets(args, directory, python_versions):
     """Run each target Python's containers, see proviso.container.
 
     Returns a dict of ContainerTargets keyed by Python version. Logs an error
-    and exits when a target can't run in a container, a container fails, or
-    the targets don't agree on the project's name.
+    and exits when the project directory doesn't exist, a target can't run in
+    a container, a container fails, or the targets don't agree on the
+    project's name.
     """
+    # Checked before any engine runs, docker's -v would create it
+    if not isdir(directory):
+        log.error(
+            f"The project directory {directory} doesn't exist or isn't a "
+            'directory'
+        )
+        exit(1)
     if not python_versions:
         log.error('No Python versions to target')
         exit(1)

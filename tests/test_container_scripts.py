@@ -271,6 +271,8 @@ class TestMetadataScript(TestCase):
                 '--dry-run',
                 '--no-deps',
                 '--ignore-installed',
+                # proviso doesn't check it on the host either
+                '--ignore-requires-python',
                 '--report',
                 join(work, 'report.json'),
                 '/tmp/x/src',
@@ -294,6 +296,7 @@ class TestMetadataScript(TestCase):
                 'pip',
                 'wheel',
                 '--no-deps',
+                '--ignore-requires-python',
                 '--wheel-dir',
                 join(work, 'wheels'),
                 '/tmp/x/src',

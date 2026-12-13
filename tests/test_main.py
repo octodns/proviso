@@ -2090,9 +2090,12 @@ class TestParseArgs(TestCase):
 
 
 class TestContainerTargets(TestCase):
-    def targets(self, python_versions, prepared=None, engine_error=None):
+    def targets(
+        self, python_versions, prepared=None, engine_error=None, isdir=True
+    ):
         args = parse_args(['--docker', '--docker-command', 'podman'])
         with (
+            patch('proviso.main.isdir', return_value=isdir) as mock_isdir,
             patch(
                 'proviso.main.find_engine',
                 return_value='/usr/bin/podman',
@@ -2109,7 +2112,20 @@ class TestContainerTargets(TestCase):
             except SystemExit:
                 mock_exit.assert_called_once_with(1)
                 result = None
+        mock_isdir.assert_called_once_with('/proj')
         return result, mock_find, mock_prepare, mock_log
+
+    def test_missing_directory(self):
+        """Checked before any engine runs, docker's -v would create it."""
+        result, mock_find, mock_prepare, mock_log = self.targets(
+            ['3.12'], isdir=False
+        )
+        self.assertIsNone(result)
+        mock_log.error.assert_called_once_with(
+            "The project directory /proj doesn't exist or isn't a directory"
+        )
+        mock_find.assert_not_called()
+        mock_prepare.assert_not_called()
 
     def test_targets(self):
         a = _target('3.10', (3, 10, 1), ['a'], ['py3-none-any'])
