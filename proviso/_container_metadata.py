@@ -9,8 +9,9 @@
 The only argument is the project's directory, which may be read-only. It's
 copied to a temporary directory first, since setuptools writes egg-info into
 the source tree. pip then builds the metadata, with all of its output on
-stderr. Exit status: 0 ok, 2 usage, 3 the build failed, 4 internal error. 1
-is left to the container engine.
+stderr. The project's Requires-Python isn't checked, as proviso doesn't check
+it on the host either. Exit status: 0 ok, 2 usage, 3 the build failed, 4
+internal error. 1 is left to the container engine.
 """
 
 import email.parser
@@ -32,8 +33,8 @@ EXIT_INTERNAL = 4
 # pip install --report, which gives the metadata without a wheel, needs 22.2
 REPORT_PIP_VERSION = (22, 2)
 
-# Caches and tool directories that never affect the metadata. .git is kept,
-# setuptools-scm and friends need it
+# Caches and tool directories that never affect the metadata. .git is kept
+# for setuptools-scm and friends, which also need git in the image
 SKIP = frozenset(
     (
         '.mypy_cache',
@@ -135,6 +136,7 @@ def build(source, work):
             '--dry-run',
             '--no-deps',
             '--ignore-installed',
+            '--ignore-requires-python',
             '--report',
             report,
             source,
@@ -142,7 +144,14 @@ def build(source, work):
     else:
         report = None
         wheels = os.path.join(work, 'wheels')
-        cmd = pip + ['wheel', '--no-deps', '--wheel-dir', wheels, source]
+        cmd = pip + [
+            'wheel',
+            '--no-deps',
+            '--ignore-requires-python',
+            '--wheel-dir',
+            wheels,
+            source,
+        ]
     # stdout carries the result, so everything pip says goes to stderr
     if subprocess.call(cmd, stdout=sys.stderr) != 0:
         return None

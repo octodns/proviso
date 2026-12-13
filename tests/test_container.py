@@ -11,8 +11,10 @@ from packaging.tags import Tag
 from proviso import _container_metadata, _container_probe
 from proviso.container import (
     DEFAULT_IMAGE,
+    RUN_OPTIONS,
     ContainerError,
     ContainerTarget,
+    Engine,
     SdistBuilder,
     find_engine,
     image_name,
@@ -26,7 +28,8 @@ from proviso.container import (
     sdist_metadata,
 )
 
-ENGINE = '/usr/bin/podman'
+PODMAN = '/usr/bin/podman'
+ENGINE = Engine(PODMAN, ('--http-proxy=false',))
 IMAGE = 'docker.io/library/python:3.12-slim'
 MARKERS = dict(
     default_environment(),
@@ -91,6 +94,40 @@ class TestRunEngine(TestCase):
         self.assertEqual('Unable to run /x/podman: denied', str(ctx.exception))
 
 
+PODMAN_HELP = """Usage:
+  podman run [options] IMAGE [COMMAND [ARG...]]
+
+Options:
+      --http-proxy        Set proxy environment variables in the container based on the host proxy vars (default true)
+"""
+DOCKER_HELP = """Usage:  docker run [OPTIONS] IMAGE [COMMAND] [ARG...]
+
+Options:
+      --pull string     Pull image before running ("always", "missing", "never") (default "missing")
+"""
+
+
+class TestEngine(TestCase):
+    def test_engine(self):
+        engine = Engine('/usr/bin/podman', ['--http-proxy=false'])
+        self.assertEqual('/usr/bin/podman', str(engine))
+        self.assertEqual(
+            "Engine('/usr/bin/podman', ('--http-proxy=false',))", repr(engine)
+        )
+        self.assertEqual(
+            [
+                '/usr/bin/podman',
+                'run',
+                *RUN_OPTIONS,
+                '--http-proxy=false',
+                'IMAGE',
+                'true',
+            ],
+            engine.run_argv('IMAGE', 'true'),
+        )
+        self.assertEqual((), Engine('/usr/bin/docker').run_options)
+
+
 class TestFindEngine(TestCase):
     def find(self, which, results, command=None):
         with patch(
@@ -107,30 +144,74 @@ class TestFindEngine(TestCase):
     def test_docker(self):
         engine, mock_run = self.find(
             {'docker': '/usr/bin/docker', 'podman': '/usr/bin/podman'},
-            [(0, 'ok', '')],
+            [(0, 'ok', ''), (0, DOCKER_HELP, '')],
         )
-        self.assertEqual('/usr/bin/docker', engine)
-        mock_run.assert_called_once_with(
-            ['/usr/bin/docker', 'version'], timeout=60
-        )
-
-    def test_docker_daemon_unreachable_falls_back_to_podman(self):
-        engine, mock_run = self.find(
-            {'docker': '/usr/bin/docker', 'podman': '/usr/bin/podman'},
-            [(1, '', 'Cannot connect to the Docker daemon\n'), (0, 'ok', '')],
-        )
-        self.assertEqual('/usr/bin/podman', engine)
+        self.assertEqual('/usr/bin/docker', engine.path)
+        # docker rejects --http-proxy
+        self.assertEqual((), engine.run_options)
         self.assertEqual(
             [
                 call(['/usr/bin/docker', 'version'], timeout=60),
-                call(['/usr/bin/podman', 'version'], timeout=60),
+                call(['/usr/bin/docker', 'run', '--help'], timeout=60),
             ],
             mock_run.call_args_list,
         )
 
+    def test_podman_cuts_host_proxies(self):
+        engine, _ = self.find(
+            {'podman': '/usr/bin/podman'}, [(0, '', ''), (0, PODMAN_HELP, '')]
+        )
+        self.assertEqual('/usr/bin/podman', engine.path)
+        self.assertEqual(('--http-proxy=false',), engine.run_options)
+
+    def test_podman_docker_shim(self):
+        """The option comes from the engine's help, not its name."""
+        engine, _ = self.find(
+            {'docker': '/usr/bin/docker'}, [(0, '', ''), (0, PODMAN_HELP, '')]
+        )
+        self.assertEqual('/usr/bin/docker', engine.path)
+        self.assertEqual(('--http-proxy=false',), engine.run_options)
+
+    def test_docker_daemon_unreachable_falls_back_to_podman(self):
+        engine, mock_run = self.find(
+            {'docker': '/usr/bin/docker', 'podman': '/usr/bin/podman'},
+            [
+                (1, '', 'Cannot connect to the Docker daemon\n'),
+                (0, 'ok', ''),
+                (0, PODMAN_HELP, ''),
+            ],
+        )
+        self.assertEqual('/usr/bin/podman', engine.path)
+        self.assertEqual(
+            [
+                call(['/usr/bin/docker', 'version'], timeout=60),
+                call(['/usr/bin/podman', 'version'], timeout=60),
+                call(['/usr/bin/podman', 'run', '--help'], timeout=60),
+            ],
+            mock_run.call_args_list,
+        )
+
+    def test_run_help_fails(self):
+        engine, _ = self.find(
+            {'docker': '/usr/bin/docker', 'podman': '/usr/bin/podman'},
+            [(0, '', ''), (2, '', 'bad'), (0, '', ''), (0, PODMAN_HELP, '')],
+        )
+        self.assertEqual('/usr/bin/podman', engine.path)
+        error, _ = self.find(
+            {'docker': '/usr/bin/docker'}, [(0, '', ''), (2, '', '')]
+        )
+        self.assertEqual(
+            'No usable container engine found:\n'
+            '  docker: `docker run --help` exited 2: no error output\n'
+            '  podman: not found',
+            str(error),
+        )
+
     def test_docker_missing(self):
-        engine, _ = self.find({'podman': '/usr/bin/podman'}, [(0, '', '')])
-        self.assertEqual('/usr/bin/podman', engine)
+        engine, _ = self.find(
+            {'podman': '/usr/bin/podman'}, [(0, '', ''), (0, PODMAN_HELP, '')]
+        )
+        self.assertEqual('/usr/bin/podman', engine.path)
 
     def test_none_usable(self):
         error, _ = self.find(
@@ -161,12 +242,16 @@ class TestFindEngine(TestCase):
     def test_explicit_command(self):
         engine, mock_run = self.find(
             {'/opt/sudo-docker': '/opt/sudo-docker', 'docker': '/x'},
-            [(0, '', '')],
+            [(0, '', ''), (0, DOCKER_HELP, '')],
             command='/opt/sudo-docker',
         )
-        self.assertEqual('/opt/sudo-docker', engine)
-        mock_run.assert_called_once_with(
-            ['/opt/sudo-docker', 'version'], timeout=60
+        self.assertEqual('/opt/sudo-docker', engine.path)
+        self.assertEqual(
+            [
+                call(['/opt/sudo-docker', 'version'], timeout=60),
+                call(['/opt/sudo-docker', 'run', '--help'], timeout=60),
+            ],
+            mock_run.call_args_list,
         )
 
     def test_explicit_command_missing(self):
@@ -180,15 +265,27 @@ class TestFindEngine(TestCase):
         mock_run.assert_not_called()
 
 
+def pull(name):
+    return call([PODMAN, 'pull', name])
+
+
+def inspect(name):
+    return call([PODMAN, 'image', 'inspect', name])
+
+
 class TestPullImage(TestCase):
     def pull(self, results, template=DEFAULT_IMAGE, version='3.12'):
-        with patch(
-            'proviso.container.run_engine', side_effect=results
-        ) as mock_run:
+        with (
+            patch(
+                'proviso.container.run_engine', side_effect=results
+            ) as mock_run,
+            patch('proviso.container.log') as mock_log,
+        ):
             try:
-                return pull_image(ENGINE, template, version), mock_run
+                result = pull_image(ENGINE, template, version)
             except ContainerError as e:
-                return e, mock_run
+                result = e
+        return result, mock_run, mock_log
 
     def test_image_name(self):
         self.assertEqual(
@@ -199,26 +296,69 @@ class TestPullImage(TestCase):
         self.assertEqual('r/{x}:3.12', image_name('r/{x}:{version}', '3.12'))
 
     def test_default(self):
-        image, mock_run = self.pull([(0, '', '')])
+        image, mock_run, mock_log = self.pull([(0, '', '')])
         self.assertEqual(IMAGE, image)
-        mock_run.assert_called_once_with([ENGINE, 'pull', IMAGE])
+        self.assertEqual([pull(IMAGE)], mock_run.call_args_list)
+        mock_log.warning.assert_not_called()
+
+    def test_pull_fails_local_image(self):
+        image, mock_run, mock_log = self.pull(
+            [(125, '', 'Trying...\nError: dial tcp: no route\n'), (0, '[]', '')]
+        )
+        self.assertEqual(IMAGE, image)
+        self.assertEqual([pull(IMAGE), inspect(IMAGE)], mock_run.call_args_list)
+        mock_log.warning.assert_called_once_with(
+            f'Unable to pull {IMAGE}, exit status 125: Error: dial tcp: no '
+            'route; using the local image'
+        )
+
+    def test_pull_fails_local_image_without_stderr(self):
+        _, _, mock_log = self.pull([(1, '', ''), (0, '', '')])
+        mock_log.warning.assert_called_once_with(
+            f'Unable to pull {IMAGE}, exit status 1; using the local image'
+        )
 
     def test_falls_back_to_rc(self):
-        image, mock_run = self.pull(
-            [(125, '', 'manifest unknown'), (0, '', '')], version='3.16'
+        image, mock_run, _ = self.pull(
+            [(125, '', 'manifest unknown'), (125, '', ''), (0, '', '')],
+            version='3.16',
         )
         self.assertEqual('docker.io/library/python:3.16-rc-slim', image)
+        # Pull, then local, for the final release's image, then the rc's
         self.assertEqual(
             [
-                call([ENGINE, 'pull', 'docker.io/library/python:3.16-slim']),
-                call([ENGINE, 'pull', 'docker.io/library/python:3.16-rc-slim']),
+                pull('docker.io/library/python:3.16-slim'),
+                inspect('docker.io/library/python:3.16-slim'),
+                pull('docker.io/library/python:3.16-rc-slim'),
             ],
             mock_run.call_args_list,
         )
 
+    def test_falls_back_to_local_rc(self):
+        image, mock_run, mock_log = self.pull(
+            [(125, '', ''), (125, '', ''), (125, '', ''), (0, '', '')],
+            version='3.16',
+        )
+        self.assertEqual('docker.io/library/python:3.16-rc-slim', image)
+        self.assertEqual(
+            [
+                pull('docker.io/library/python:3.16-slim'),
+                inspect('docker.io/library/python:3.16-slim'),
+                pull('docker.io/library/python:3.16-rc-slim'),
+                inspect('docker.io/library/python:3.16-rc-slim'),
+            ],
+            mock_run.call_args_list,
+        )
+        mock_log.warning.assert_called_once()
+
     def test_both_fail(self):
-        error, _ = self.pull(
-            [(125, '', 'manifest unknown'), (125, '', 'not found')],
+        error, _, _ = self.pull(
+            [
+                (125, '', 'manifest unknown'),
+                (125, '', ''),
+                (125, '', 'not found'),
+                (125, '', ''),
+            ],
             version='3.99',
         )
         message = str(error)
@@ -236,18 +376,23 @@ class TestPullImage(TestCase):
         self.assertIn('not found', message)
 
     def test_custom_template_no_fallback(self):
-        error, mock_run = self.pull(
-            [(125, '', '')], template='example.com/py:{version}'
+        error, mock_run, _ = self.pull(
+            [(125, '', ''), (125, '', '')], template='example.com/py:{version}'
         )
         self.assertEqual(
             'Unable to pull example.com/py:3.12, exit status 125', str(error)
         )
-        mock_run.assert_called_once()
+        self.assertEqual(
+            [pull('example.com/py:3.12'), inspect('example.com/py:3.12')],
+            mock_run.call_args_list,
+        )
 
     def test_patch_version_no_fallback(self):
-        error, mock_run = self.pull([(125, '', 'nope')], version='3.12.99')
+        error, mock_run, _ = self.pull(
+            [(125, '', 'nope'), (1, '', '')], version='3.12.99'
+        )
         self.assertIn('python:3.12.99-slim', str(error))
-        mock_run.assert_called_once()
+        self.assertEqual(2, mock_run.call_count)
 
 
 class TestProbe(TestCase):
@@ -263,7 +408,7 @@ class TestProbe(TestCase):
     def test_argv(self):
         self.assertEqual(
             [
-                ENGINE,
+                PODMAN,
                 'run',
                 '--rm',
                 '--pull=never',
@@ -274,6 +419,7 @@ class TestProbe(TestCase):
                 'ALL',
                 '--security-opt',
                 'no-new-privileges',
+                '--http-proxy=false',
                 '--network',
                 'none',
                 IMAGE,
@@ -398,7 +544,7 @@ class TestProjectMetadata(TestCase):
         argv = metadata_argv(ENGINE, IMAGE, '/home/me/proj')
         self.assertEqual(
             [
-                ENGINE,
+                PODMAN,
                 'run',
                 '--rm',
                 '--pull=never',
@@ -409,8 +555,10 @@ class TestProjectMetadata(TestCase):
                 'ALL',
                 '--security-opt',
                 'no-new-privileges',
+                '--http-proxy=false',
                 '--tmpfs',
-                '/tmp',
+                # Docker's default is noexec
+                '/tmp:rw,exec,nosuid,nodev',
                 '--security-opt',
                 'label=disable',
                 '-e',
@@ -436,6 +584,16 @@ class TestProjectMetadata(TestCase):
         )
         # Default networking, pip fetches the build requirements
         self.assertNotIn('--network', argv)
+
+    def test_argv_docker_engine(self):
+        """An engine without --http-proxy gets no such option."""
+        docker = Engine('/usr/bin/docker')
+        for argv in (
+            metadata_argv(docker, IMAGE, '/home/me/proj'),
+            probe_argv(docker, IMAGE),
+        ):
+            self.assertEqual(['/usr/bin/docker', 'run'], argv[:2])
+            self.assertFalse(any('proxy' in arg for arg in argv[:-3]))
 
     def test_argv_environment_is_fixed(self):
         """No -e carries a host value, whatever the host environment."""
@@ -577,7 +735,12 @@ class TestSdistMetadata(TestCase):
             _, mock_run = self.build((0, json.dumps({}), ''))
         argv = mock_run.call_args.args[0]
         self.assertEqual(metadata_argv(ENGINE, IMAGE, self.DIRECTORY), argv)
-        self.assertEqual([ENGINE, 'run'], argv[:2])
+        self.assertEqual([PODMAN, 'run'], argv[:2])
+        # The project build's fixes apply to sdists too
+        self.assertIn('--http-proxy=false', argv)
+        self.assertEqual(
+            '/tmp:rw,exec,nosuid,nodev', argv[argv.index('--tmpfs') + 1]
+        )
         for option in (
             '--rm',
             '--pull=never',

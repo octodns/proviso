@@ -58,6 +58,10 @@ because of a `python_full_version` marker or a `Requires-Python` that needs a
 later patch release. Targets must not overlap, so `3.12` can't be combined
 with `3.12.5` or `3`. Use `3.12` and `3.13`, or `3.12.4` and `3.12.5`.
 
+proviso doesn't check your project's own `Requires-Python` against the
+targets, with or without `--docker`. A target that your project doesn't
+support still gets resolved.
+
 Include specific extras (e.g., dev dependencies):
 
 ```bash
@@ -240,8 +244,15 @@ contain `{version}`:
 proviso --docker --docker-image registry.example.com/python:{version}-slim
 ```
 
-The image must run `python` with pip. proviso pulls each image before it runs
-it, and checks that the interpreter belongs to the target version. A target
+The image must run `python` with pip. The default `-slim` images don't include
+git, so a project that takes its version from its repository, such as with
+setuptools-scm, needs a `--docker-image` that includes git.
+
+proviso pulls each image before it runs it. If the pull fails but the image is
+already present locally, proviso logs a warning and uses the local image. For
+an `X.Y` target with the default image, the order is: pull `X.Y-slim`, use a
+local `X.Y-slim`, pull `X.Y-rc-slim`, then use a local `X.Y-rc-slim`. proviso
+checks that the image's interpreter belongs to the target version. A target
 that's a whole major series, such as `3`, isn't accepted with `--docker`.
 
 ##### What the build container can access
@@ -252,9 +263,16 @@ that's a whole major series, such as `3`, isn't accepted with `--docker`.
   from the copy. Caches and virtualenvs, such as `.tox` and directories with a
   `pyvenv.cfg`, aren't copied.
 - The network, since pip downloads the project's build requirements. The
-  container gets no index URLs, credentials, or other values from the host's
-  environment, so the build requirements must be available from PyPI. A
-  private index for build requirements isn't supported with `--docker` yet.
+  container gets no index URLs, credentials, proxy variables, or other values
+  from the host's environment, so the build requirements must be available
+  from PyPI without a proxy. A private index or a proxy for build
+  requirements isn't supported with `--docker` yet. With podman, proviso
+  passes `--http-proxy=false` so podman doesn't copy the host's proxy
+  variables into the containers. The Docker CLI adds the proxies configured
+  under `proxies` in its `~/.docker/config.json` to every container it starts,
+  credentials included. proviso doesn't turn that off.
+- A writable, in-memory `/tmp` that allows running programs, so build
+  requirements such as Cython or ninja work.
 
 On SELinux, proviso disables label separation for the build container rather
 than relabel your project directory.
@@ -281,8 +299,9 @@ restrictions:
   unpacked files, inside its private temporary directory only, so the
   container's user can read them.
 - The build gets the default network, so pip can download the build
-  requirements from PyPI. It gets no index URLs, credentials, or other values
-  from the host's environment.
+  requirements from PyPI. It gets no index URLs, credentials, proxy
+  variables, or other values from the host's environment, see
+  [What the build container can access](#what-the-build-container-can-access).
 - The package's build code runs under the target Python, not the host's, and
   doesn't run on the host.
 

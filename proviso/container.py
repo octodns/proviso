@@ -36,7 +36,8 @@ DEFAULT_RC_IMAGE = 'docker.io/library/python:{version}-rc-slim'
 
 # Tried in this order when no engine is given
 ENGINES = ('docker', 'podman')
-# How long to wait for an engine's pre-flight `version` answer, in seconds
+# How long to wait for an engine's pre-flight `version` and `run --help`
+# answers, in seconds
 PREFLIGHT_TIMEOUT = 60
 
 # Options shared by every run, the container gets no privileges
@@ -52,7 +53,10 @@ RUN_OPTIONS = (
     'no-new-privileges',
 )
 
-# A metadata build's environment, nothing comes from the host's
+# A metadata build's whole environment, besides what the image sets. Nothing
+# comes from the host's: podman would copy the host's proxy variables, so
+# they're cut with --http-proxy=false, see Engine. Docker's CLI still adds the
+# proxies in its ~/.docker/config.json, which proviso can't turn off
 BUILD_ENVIRONMENT = (
     'HOME=/tmp',
     'PIP_NO_CACHE_DIR=1',
@@ -63,6 +67,10 @@ BUILD_ENVIRONMENT = (
 
 # Where the project, or sdist, is mounted in the build container
 SOURCE_MOUNT = '/src'
+# The build's writable space. Docker's default is noexec, which stops pip's
+# build environment loading a compiled build requirement, such as Cython, or
+# running an installed one, such as ninja
+TMPFS = '/tmp:rw,exec,nosuid,nodev'
 
 # The in-container scripts' exit statuses, see _container_probe and
 # _container_metadata. 1 is the engine's
@@ -119,13 +127,53 @@ captured stderr:
 --------------------------------------------------------------------------------'''
 
 
+class Engine:
+    """A container engine: its executable and the options every run gets."""
+
+    def __init__(self, path, run_options=()):
+        self.path = path
+        self.run_options = tuple(run_options)
+
+    def __str__(self):
+        return self.path
+
+    def __repr__(self):
+        return f'Engine({self.path!r}, {self.run_options!r})'
+
+    def run_argv(self, *args):
+        """Return the argv of a run with RUN_OPTIONS, the engine's, and args."""
+        return [self.path, 'run', *RUN_OPTIONS, *self.run_options, *args]
+
+
+def _run_options(candidate, path):
+    """Return the run options the engine at path needs, see Engine.
+
+    podman copies the host's proxy variables into every container unless
+    it's given --http-proxy=false, which docker rejects. Whether the engine
+    takes it is read from its own `run --help`, since `docker` may be
+    podman's shim and a --docker-command any wrapper. Raises ContainerError
+    when that fails, rather than guess.
+    """
+    status, stdout, stderr = run_engine(
+        [path, 'run', '--help'], timeout=PREFLIGHT_TIMEOUT
+    )
+    if status != 0:
+        detail = stderr.strip() or 'no error output'
+        raise ContainerError(
+            f'`{candidate} run --help` exited {status}: {detail}'
+        )
+    if '--http-proxy' in stdout:
+        return ('--http-proxy=false',)
+    return ()
+
+
 def find_engine(command=None):
-    """Return the path of the container engine to use.
+    """Return the Engine to use.
 
     That's command when it's given, otherwise the first of ENGINES. Either
     way it must be on the PATH and answer `version`, docker can be installed
-    with its daemon out of reach. Raises ContainerError saying what was tried
-    when none works.
+    with its daemon out of reach, and `run --help`, see _run_options. Raises
+    ContainerError saying what was tried when none works.
     """
     candidates = (command,) if command else ENGINES
     problems = []
@@ -147,7 +195,10 @@ def find_engine(command=None):
                 f'{candidate}: `{candidate} version` exited {status}: {detail}'
             )
             continue
-        return path
+        try:
+            return Engine(path, _run_options(candidate, path))
+        except ContainerError as e:
+            problems.append(f'{candidate}: {e}')
     tried = '\n'.join(f'  {problem}' for problem in problems)
     raise ContainerError(f'No usable container engine found:\n{tried}')
 
@@ -160,8 +211,10 @@ def image_name(template, version):
 def pull_image(engine, template, version):
     """Pull the image for a target Python and return its name.
 
-    With DEFAULT_IMAGE and an X.Y target, DEFAULT_RC_IMAGE is tried when the
-    final release's image can't be pulled.
+    When the pull fails but the image is already present, a warning is
+    logged and the local image is used. With DEFAULT_IMAGE and an X.Y target,
+    DEFAULT_RC_IMAGE is tried next, the same way, when the final release's
+    image can neither be pulled nor found locally.
     """
     templates = [template]
     if template == DEFAULT_IMAGE and len(PythonSeries(version).release) == 2:
@@ -170,8 +223,16 @@ def pull_image(engine, template, version):
     for candidate in templates:
         image = image_name(candidate, version)
         log.info(f'Pulling {image}')
-        status, _, stderr = run_engine([engine, 'pull', image])
+        status, _, stderr = run_engine([engine.path, 'pull', image])
         if status == 0:
+            return image
+        if image_present(engine, image):
+            lines = stderr.strip().splitlines()
+            detail = f': {lines[-1]}' if lines else ''
+            log.warning(
+                f'Unable to pull {image}, exit status {status}{detail}; '
+                'using the local image'
+            )
             return image
         failures.append(
             _with_output(
@@ -179,6 +240,12 @@ def pull_image(engine, template, version):
             )
         )
     raise ContainerError('\n'.join(failures))
+
+
+def image_present(engine, image):
+    """Return whether image is present locally."""
+    status, _, _ = run_engine([engine.path, 'image', 'inspect', image])
+    return status == 0
 
 
 def _run_script(argv, what, script_failed):
@@ -223,10 +290,7 @@ def _is_str_list(value):
 
 def probe_argv(engine, image):
     """Return the probe's command line, no mounts and no network."""
-    return [
-        engine,
-        'run',
-        *RUN_OPTIONS,
+    return engine.run_argv(
         '--network',
         'none',
         image,
@@ -234,7 +298,7 @@ def probe_argv(engine, image):
         '-I',
         '-c',
         _module_source(_container_probe),
-    ]
+    )
 
 
 def probe(engine, image, version):
@@ -294,9 +358,12 @@ def metadata_argv(engine, image, directory):
 
     The project, or unpacked sdist, directory is mounted read-only. The
     container gets the default network, pip fetches the build requirements,
-    but nothing from the host's environment. :Z or :z would relabel the
-    user's directory, so SELinux separation is disabled for this container
-    instead.
+    but nothing from the host's environment: no index URLs, credentials or
+    proxy variables, see BUILD_ENVIRONMENT. So a build that needs a proxy
+    can't fetch its build requirements, except through the proxies in
+    Docker's ~/.docker/config.json, which its CLI adds. :Z or :z would
+    relabel the user's directory, so SELinux separation is disabled for this
+    container instead. The tmpfs allows exec, see TMPFS.
     """
     directory = abspath(directory)
     if ':' in directory or ',' in directory:
@@ -307,12 +374,9 @@ def metadata_argv(engine, image, directory):
     environment = []
     for value in BUILD_ENVIRONMENT:
         environment.extend(('-e', value))
-    return [
-        engine,
-        'run',
-        *RUN_OPTIONS,
+    return engine.run_argv(
         '--tmpfs',
-        '/tmp',
+        TMPFS,
         '--security-opt',
         'label=disable',
         *environment,
@@ -324,7 +388,7 @@ def metadata_argv(engine, image, directory):
         '-c',
         _module_source(_container_metadata),
         SOURCE_MOUNT,
-    ]
+    )
 
 
 def _build_metadata(engine, image, directory, what, failed, strings, lists):
