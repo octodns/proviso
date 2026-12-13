@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from functools import cached_property
 from os import environ
 from os.path import isfile, join
@@ -25,6 +26,20 @@ def _runner(cmd, cwd=None, extra_environ=None):
         env.update(extra_environ)
 
     run(cmd, cwd=cwd, env=env, capture_output=True, check=True)
+
+
+@contextmanager
+def _withheld_environ():
+    """Remove _WITHHELD_ENVIRON from this process's environment until exit.
+
+    build installs the isolated environment's requirements with this
+    process's environment, and offers no way to filter it.
+    """
+    saved = {k: environ.pop(k) for k in _WITHHELD_ENVIRON if k in environ}
+    try:
+        yield
+    finally:
+        environ.update(saved)
 
 
 class Builder:
@@ -116,8 +131,14 @@ def build_sdist_metadata(source_dir):
     rather than the target Python, so a backend that computes dependencies
     from the running interpreter reports them for this one, and the result is
     reused for every target Python.
+
+    The index URL environment variables are withheld from the build, both the
+    backend and the install of its requirements.
     """
-    message = project_wheel_metadata(source_dir, isolated=True)
+    with _withheld_environ():
+        message = project_wheel_metadata(
+            source_dir, isolated=True, runner=_runner
+        )
     # The message can't be reliably serialized back to text (multi-line
     # fields fail to fold), so only carry over what proviso uses.
     raw = {'requires_dist': message.get_all('Requires-Dist') or []}
