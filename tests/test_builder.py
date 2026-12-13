@@ -83,6 +83,29 @@ class TestRunner(TestCase):
                 self.assertEqual('val1', env['VAR1'])
                 self.assertEqual('val2', env['VAR2'])
 
+    def test_runner_withholds_index_urls(self):
+        """Test that _runner doesn't pass index URLs, which may hold
+        credentials, to the build backend."""
+        environment = {
+            'PROVISO_INDEX_URL': 'https://user:token@example.com/simple/',
+            'PROVISO_EXTRA_INDEX_URL': 'https://user:token@example.net/simple/',
+            'PATH': '/usr/bin',
+        }
+
+        with patch('proviso.builder.run') as mock_run:
+            with patch('proviso.builder.environ', environment):
+                _runner(['echo', 'test'], extra_environ={'EXTRA': 'x'})
+
+                env = mock_run.call_args[1]['env']
+
+                self.assertNotIn('PROVISO_INDEX_URL', env)
+                self.assertNotIn('PROVISO_EXTRA_INDEX_URL', env)
+                self.assertEqual('/usr/bin', env['PATH'])
+                self.assertEqual('x', env['EXTRA'])
+        # The process's own environment isn't modified
+        self.assertIn('PROVISO_INDEX_URL', environment)
+        self.assertIn('PROVISO_EXTRA_INDEX_URL', environment)
+
 
 class TestBuilder(TestCase):
     def test_init_sets_directory(self):
