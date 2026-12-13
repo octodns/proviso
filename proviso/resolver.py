@@ -297,7 +297,8 @@ def let_others_read(root):
     Directories get o+rx and regular files o+r, other bits are kept.
     Symlinks are neither changed nor followed, so nothing outside root is
     touched. For an unpacked sdist in a temporary directory, which a build
-    container's user, see proviso.container, can't read otherwise.
+    container's user, see proviso.container, can't read under a restrictive
+    umask such as 077.
     """
     for directory, _, filenames in walk(root):
         for path in (directory, *(join(directory, f) for f in filenames)):
@@ -902,7 +903,7 @@ class PyPIProvider(AbstractProvider):
                     metadata = build_sdist_metadata(path)
                 else:
                     # The builder may run as another user, e.g. in a
-                    # container, and the temporary directory is private
+                    # container, and the unpacked files follow the umask
                     let_others_read(path)
                     metadata = self.sdist_builder(path)
             except Exception as e:
