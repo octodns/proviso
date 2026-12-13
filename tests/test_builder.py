@@ -325,9 +325,7 @@ class TestBuildSdistMetadata(TestCase):
             'proviso.builder.project_wheel_metadata', return_value=message
         ) as mock_metadata:
             metadata = build_sdist_metadata('/src')
-        mock_metadata.assert_called_once_with(
-            '/src', isolated=True, runner=_runner
-        )
+        mock_metadata.assert_called_once_with('/src', isolated=True)
         self.assertEqual(
             [Requirement('six'), Requirement('pytest; extra == "test"')],
             metadata.requires_dist,

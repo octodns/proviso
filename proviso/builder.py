@@ -136,9 +136,7 @@ def build_sdist_metadata(source_dir):
     backend and the install of its requirements.
     """
     with _withheld_environ():
-        message = project_wheel_metadata(
-            source_dir, isolated=True, runner=_runner
-        )
+        message = project_wheel_metadata(source_dir, isolated=True)
     # The message can't be reliably serialized back to text (multi-line
     # fields fail to fold), so only carry over what proviso uses.
     raw = {'requires_dist': message.get_all('Requires-Dist') or []}
