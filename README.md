@@ -231,10 +231,10 @@ proviso --docker --docker-command podman
 
 The default image is `docker.io/library/python:{version}-slim`. proviso
 replaces `{version}` with each target version as you give it, such as `3.12`
-or `3.12.4`. If the default image for an `X.Y` target can't be pulled,
-proviso tries `X.Y-rc-slim`, for a Python that's only released as a
-pre-release so far. Use another image with `--docker-image`, which must
-contain `{version}`:
+or `3.12.4`. If the default image for an `X.Y` target can neither be pulled
+nor found locally, proviso tries `X.Y-rc-slim`, for a Python that's only
+released as a pre-release so far. Use another image with `--docker-image`,
+which must contain `{version}`:
 
 ```bash
 proviso --docker --docker-image registry.example.com/python:{version}-slim
