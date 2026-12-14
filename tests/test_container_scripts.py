@@ -4,13 +4,13 @@ import sys
 import zipfile
 from email.message import Message
 from io import StringIO
-from os import makedirs
+from os import chmod, geteuid, makedirs, symlink, walk
 from os.path import isdir, join
 from runpy import run_path
 from subprocess import run
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import TestCase, skipIf
 from unittest.mock import patch
 
 from packaging.markers import default_environment
@@ -24,7 +24,7 @@ from proviso._container_metadata import (
     EXIT_USAGE,
     build,
     from_message,
-    ignore,
+    make_ignore,
     pip_version,
     read_report,
     read_wheel,
@@ -155,10 +155,39 @@ class TestMetadataScript(TestCase):
                 pass
             for name in ('.tox', 'src', '.git'):
                 makedirs(join(tmpdir, name))
+            with open(join(tmpdir, 'a.py'), 'w'):
+                pass
             names = ['venv', '.tox', 'src', '.git', '__pycache__', 'a.py']
+            skipped = []
             self.assertEqual(
-                ['venv', '.tox', '__pycache__'], ignore(tmpdir, names)
+                ['venv', '.tox', '__pycache__'],
+                make_ignore(tmpdir, skipped)(tmpdir, names),
             )
+            self.assertEqual([], skipped)
+
+    @skipIf(geteuid() == 0, 'root can read anything')
+    def test_ignore_unreadable(self):
+        with TemporaryDirectory() as tmpdir:
+            makedirs(join(tmpdir, 'sub', 'locked'))
+            makedirs(join(tmpdir, 'sub', 'open'))
+            for name in ('ok.py', 'sub/.x.swp', 'sub/locked/f'):
+                with open(join(tmpdir, name), 'w'):
+                    pass
+            symlink('missing', join(tmpdir, 'sub', 'dangling'))
+            chmod(join(tmpdir, 'sub', '.x.swp'), 0)
+            chmod(join(tmpdir, 'sub', 'locked'), 0)
+            try:
+                sub = join(tmpdir, 'sub')
+                skipped = []
+                ignore = make_ignore(tmpdir, skipped)
+                self.assertEqual(
+                    ['.x.swp', 'locked'],
+                    ignore(sub, ['.x.swp', 'locked', 'open', 'dangling']),
+                )
+                self.assertEqual([], ignore(tmpdir, ['ok.py']))
+                self.assertEqual(['sub/.x.swp', 'sub/locked'], sorted(skipped))
+            finally:
+                chmod(join(tmpdir, 'sub', 'locked'), 0o700)
 
     def test_pip_version(self):
         for version, expected in (
@@ -337,9 +366,56 @@ class TestMetadataScript(TestCase):
                 ['-c', src], build_result={'name': 'proj'}
             )
         self.assertEqual(EXIT_OK, status)
-        self.assertEqual({'name': 'proj'}, json.loads(stdout))
+        self.assertEqual({'name': 'proj', 'unreadable': []}, json.loads(stdout))
         # Built from a copy, not the source
         self.assertNotEqual(src, copies[0])
+
+    @skipIf(geteuid() == 0, 'root can read anything')
+    def test_main_unreadable(self):
+        copied = {}
+
+        def fake_build(source, work):
+            for _, dirs, files in walk(source):
+                copied.setdefault('dirs', []).extend(dirs)
+                copied.setdefault('files', []).extend(files)
+            return {'name': 'proj'}
+
+        with TemporaryDirectory() as src:
+            makedirs(join(src, 'pkg'))
+            makedirs(join(src, 'config', 'private'))
+            for name in ('pkg/a.py', 'config/.ips.yaml.swp', '.env'):
+                with open(join(src, name), 'w'):
+                    pass
+            with open(join(src, 'config', 'private', 'k'), 'w'):
+                pass
+            chmod(join(src, 'config', '.ips.yaml.swp'), 0)
+            chmod(join(src, '.env'), 0)
+            chmod(join(src, 'config', 'private'), 0)
+            stdout = StringIO()
+            try:
+                with (
+                    patch.object(
+                        _container_metadata, 'build', side_effect=fake_build
+                    ),
+                    patch('sys.stdout', stdout),
+                ):
+                    status = _container_metadata.run(['-c', src])
+            finally:
+                chmod(join(src, 'config', 'private'), 0o700)
+        self.assertEqual(EXIT_OK, status)
+        self.assertEqual(
+            {
+                'name': 'proj',
+                'unreadable': [
+                    '.env',
+                    'config/.ips.yaml.swp',
+                    'config/private',
+                ],
+            },
+            json.loads(stdout.getvalue()),
+        )
+        self.assertEqual(['a.py'], copied['files'])
+        self.assertEqual(['pkg', 'config'], copied['dirs'])
 
     def test_main_build_failed(self):
         with TemporaryDirectory() as src:

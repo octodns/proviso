@@ -64,14 +64,39 @@ MULTIPLE_USE = frozenset(
 )
 
 
-def ignore(path, names):
-    """copytree ignore: caches, tool directories and virtualenvs."""
-    return [
-        name
-        for name in names
-        if name in SKIP
-        or os.path.isfile(os.path.join(path, name, 'pyvenv.cfg'))
-    ]
+def unreadable(path, directory):
+    """Return whether the container's user can't read path.
+
+    Symlinks are copied as links, so they're never unreadable. Directories
+    also need to be searchable.
+    """
+    if os.path.islink(path):
+        return False
+    mode = os.R_OK
+    if directory:
+        mode |= os.X_OK
+    return not os.access(path, mode)
+
+
+def make_ignore(root, skipped):
+    """Return a copytree ignore: caches, tool directories and virtualenvs.
+
+    Anything the container's user can't read is skipped too, since copytree
+    would fail on it. Its path relative to root is appended to skipped.
+    """
+
+    def ignore(path, names):
+        ignored = []
+        for name in names:
+            full = os.path.join(path, name)
+            if name in SKIP or os.path.isfile(os.path.join(full, 'pyvenv.cfg')):
+                ignored.append(name)
+            elif unreadable(full, os.path.isdir(full)):
+                ignored.append(name)
+                skipped.append(os.path.relpath(full, root))
+        return ignored
+
+    return ignore
 
 
 def pip_version():
@@ -166,10 +191,14 @@ def main(argv):
         return EXIT_USAGE
     work = tempfile.mkdtemp()
     source = os.path.join(work, 'src')
-    shutil.copytree(argv[1], source, symlinks=True, ignore=ignore)
+    skipped = []
+    shutil.copytree(
+        argv[1], source, symlinks=True, ignore=make_ignore(argv[1], skipped)
+    )
     metadata = build(source, work)
     if metadata is None:
         return EXIT_BUILD_FAILED
+    metadata['unreadable'] = sorted(skipped)
     json.dump(metadata, sys.stdout)
     return EXIT_OK
 

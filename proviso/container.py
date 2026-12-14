@@ -284,6 +284,10 @@ def _parse_json_object(stdout, what):
     return data
 
 
+# The most unreadable paths a warning names
+MAX_UNREADABLE_SHOWN = 10
+
+
 def _is_str_list(value):
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
@@ -412,6 +416,21 @@ def _build_metadata(engine, image, directory, what, failed, strings, lists):
         if not _is_str_list(value):
             raise ContainerError(f'{what} returned an invalid {key}')
         raw[key] = value
+
+    unreadable = data.get('unreadable', [])
+    if not _is_str_list(unreadable):
+        raise ContainerError(f'{what} returned an invalid unreadable')
+    if unreadable:
+        shown = ', '.join(unreadable[:MAX_UNREADABLE_SHOWN])
+        more = len(unreadable) - MAX_UNREADABLE_SHOWN
+        if more > 0:
+            shown = f'{shown}, and {more} more'
+        log.warning(
+            f'{len(unreadable)} path(s) in the project were left out of the '
+            f'build in {image} because its user can\'t read them: {shown}. '
+            "The build may fail or differ if it needs them, so make them "
+            'readable by others if it does.'
+        )
 
     metadata = Metadata.from_raw(raw, validate=False)
     try:
