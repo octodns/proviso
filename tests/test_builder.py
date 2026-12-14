@@ -338,6 +338,59 @@ class TestBuildSdistMetadata(TestCase):
             metadata = build_sdist_metadata('/src')
         self.assertEqual([], metadata.requires_dist)
 
+    def test_withholds_index_urls(self):
+        fake = {
+            'PROVISO_INDEX_URL': 'https://u:p@one/simple',
+            'PROVISO_EXTRA_INDEX_URL': 'https://u:p@two/simple',
+            'HOME': '/home/user',
+        }
+        original = dict(fake)
+        seen = []
+
+        def project_wheel_metadata(*args, **kwargs):
+            seen.append(dict(fake))
+            return Message()
+
+        with (
+            patch('proviso.builder.environ', fake),
+            patch(
+                'proviso.builder.project_wheel_metadata',
+                side_effect=project_wheel_metadata,
+            ),
+        ):
+            build_sdist_metadata('/src')
+        self.assertEqual([{'HOME': '/home/user'}], seen)
+        self.assertEqual(original, fake)
+
+    def test_restores_index_urls_on_error(self):
+        fake = {
+            'PROVISO_INDEX_URL': 'https://u:p@one/simple',
+            'PROVISO_EXTRA_INDEX_URL': 'https://u:p@two/simple',
+            'HOME': '/home/user',
+        }
+        original = dict(fake)
+        with (
+            patch('proviso.builder.environ', fake),
+            patch(
+                'proviso.builder.project_wheel_metadata',
+                side_effect=RuntimeError('boom'),
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                build_sdist_metadata('/src')
+        self.assertEqual(original, fake)
+
+    def test_index_urls_unset(self):
+        fake = {'HOME': '/home/user'}
+        with (
+            patch('proviso.builder.environ', fake),
+            patch(
+                'proviso.builder.project_wheel_metadata', return_value=Message()
+            ),
+        ):
+            build_sdist_metadata('/src')
+        self.assertEqual({'HOME': '/home/user'}, fake)
+
 
 class TestSdistPkgInfoMetadata(TestCase):
     def test_missing_metadata_version_is_unreliable(self):
