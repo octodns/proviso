@@ -338,14 +338,20 @@ Caveats:
 
 - Building executes the package's build code, so only use `--build-sdists` for
   packages you trust.
-- Without `--docker`, the build runs on the host under the Python running
-  proviso, not the target Python, and the result is reused for every target
-  Python version. A package whose dependencies vary by Python version may be
+- Without `--docker`, the build and the install of its build requirements run
+  on the host with your user's access and environment, except that proviso
+  withholds `PROVISO_INDEX_URL` and `PROVISO_EXTRA_INDEX_URL`. That doesn't
+  hide credentials from code that's determined to find them, because it can
+  still read proviso's environment and command line, for example through
+  `/proc` on Linux.
+- Without `--docker`, the build also runs under the Python running proviso,
+  not the target Python, and the result is reused for every target Python
+  version. A package whose dependencies vary by Python version may be
   resolved incorrectly (see
   [#53](https://github.com/octodns/proviso/issues/53)). A warning names each
   package that's built this way.
 - With `--docker`, each target Python builds the sdist in its own container,
-  which resolves #53. See
+  which doesn't inherit that environment and resolves #53. See
   [Building sdists in containers](#building-sdists-in-containers).
 
 #### Direct references
