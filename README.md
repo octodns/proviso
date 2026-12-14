@@ -260,8 +260,11 @@ that's a whole major series, such as `3`, isn't accepted with `--docker`.
   from the copy. Caches and virtualenvs, such as `.tox` and directories with a
   `pyvenv.cfg`, aren't copied. Files and directories that user can't read,
   such as a mode 0600 editor swap file or `.env`, are left out of the copy too,
-  and proviso logs a warning naming them. If the build needs one of them, it
-  fails or differs, so make it readable by others.
+  and proviso logs a warning naming them. An unreadable top-level
+  `pyproject.toml`, `setup.cfg`, or `setup.py` is an error instead. If the
+  build reads one of the files left out, it can fail, or succeed with
+  dependencies missing from the output, so make such a file readable by
+  others.
 - The network, since pip downloads the project's build requirements. The
   container gets no index URLs, credentials, proxy variables, or other values
   from the host's environment, so the build requirements must be available

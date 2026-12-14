@@ -650,10 +650,17 @@ class TestProjectMetadata(TestCase):
         message = mock_log.warning.call_args.args[0]
         self.assertIn(
             f"2 path(s) in the project were left out of the build in {IMAGE} "
-            "because its user can't read them: .env, a/b.swp.",
+            "because its user can't read them: '.env', 'a/b.swp'.",
             message,
         )
         self.assertIn('make them readable by others', message)
+
+    def test_unreadable_names_are_escaped(self):
+        with patch('proviso.container.log') as mock_log:
+            self.build((0, metadata_output(unreadable=['a\nb']), ''))
+        message = mock_log.warning.call_args.args[0]
+        self.assertIn("'a\\nb'", message)
+        self.assertNotIn('\n', message)
 
     def test_unreadable_warning_is_capped(self):
         paths = [f'f{i:02}' for i in range(13)]
@@ -661,7 +668,9 @@ class TestProjectMetadata(TestCase):
             self.build((0, metadata_output(unreadable=paths), ''))
         message = mock_log.warning.call_args.args[0]
         self.assertIn('13 path(s)', message)
-        self.assertIn(', '.join(paths[:10]) + ', and 3 more.', message)
+        self.assertIn(
+            ', '.join(repr(p) for p in paths[:10]) + ', and 3 more.', message
+        )
         self.assertNotIn('f10', message)
 
     def test_readable_does_not_warn(self):

@@ -170,24 +170,32 @@ class TestMetadataScript(TestCase):
         with TemporaryDirectory() as tmpdir:
             makedirs(join(tmpdir, 'sub', 'locked'))
             makedirs(join(tmpdir, 'sub', 'open'))
+            makedirs(join(tmpdir, 'sub', 'listed'))
             for name in ('ok.py', 'sub/.x.swp', 'sub/locked/f'):
                 with open(join(tmpdir, name), 'w'):
                     pass
             symlink('missing', join(tmpdir, 'sub', 'dangling'))
             chmod(join(tmpdir, 'sub', '.x.swp'), 0)
             chmod(join(tmpdir, 'sub', 'locked'), 0)
+            # Readable, but its entries can't be reached
+            chmod(join(tmpdir, 'sub', 'listed'), 0o400)
             try:
                 sub = join(tmpdir, 'sub')
                 skipped = []
                 ignore = make_ignore(tmpdir, skipped)
                 self.assertEqual(
-                    ['.x.swp', 'locked'],
-                    ignore(sub, ['.x.swp', 'locked', 'open', 'dangling']),
+                    ['.x.swp', 'locked', 'listed'],
+                    ignore(
+                        sub, ['.x.swp', 'locked', 'listed', 'open', 'dangling']
+                    ),
                 )
                 self.assertEqual([], ignore(tmpdir, ['ok.py']))
-                self.assertEqual(['sub/.x.swp', 'sub/locked'], sorted(skipped))
+                self.assertEqual(
+                    ['sub/.x.swp', 'sub/listed', 'sub/locked'], sorted(skipped)
+                )
             finally:
                 chmod(join(tmpdir, 'sub', 'locked'), 0o700)
+                chmod(join(tmpdir, 'sub', 'listed'), 0o700)
 
     def test_pip_version(self):
         for version, expected in (
@@ -415,7 +423,46 @@ class TestMetadataScript(TestCase):
             json.loads(stdout.getvalue()),
         )
         self.assertEqual(['a.py'], copied['files'])
-        self.assertEqual(['pkg', 'config'], copied['dirs'])
+        self.assertEqual(['config', 'pkg'], sorted(copied['dirs']))
+
+    @skipIf(geteuid() == 0, 'root can read anything')
+    def test_main_unreadable_build_file(self):
+        for name in ('pyproject.toml', 'setup.cfg', 'setup.py'):
+            with self.subTest(name=name), TemporaryDirectory() as src:
+                makedirs(join(src, 'pkg'))
+                for path in (name, join('pkg', 'setup.py'), '.env'):
+                    with open(join(src, path), 'w'):
+                        pass
+                chmod(join(src, name), 0)
+                chmod(join(src, '.env'), 0)
+                status, stdout, stderr, copies = self.main(
+                    ['-c', src], build_result={'name': 'proj'}
+                )
+                self.assertEqual(EXIT_BUILD_FAILED, status)
+                self.assertEqual('', stdout)
+                self.assertEqual(
+                    f"The container's user can't read {name}, which the "
+                    'build needs; make it readable by others\n',
+                    stderr,
+                )
+                # Never built
+                self.assertEqual([], copies)
+
+    @skipIf(geteuid() == 0, 'root can read anything')
+    def test_main_unreadable_nested_build_file(self):
+        # Only the top-level files define the project
+        with TemporaryDirectory() as src:
+            makedirs(join(src, 'pkg'))
+            with open(join(src, 'pkg', 'setup.py'), 'w'):
+                pass
+            chmod(join(src, 'pkg', 'setup.py'), 0)
+            status, stdout, _, _ = self.main(
+                ['-c', src], build_result={'name': 'proj'}
+            )
+        self.assertEqual(EXIT_OK, status)
+        self.assertEqual(
+            {'name': 'proj', 'unreadable': ['pkg/setup.py']}, json.loads(stdout)
+        )
 
     def test_main_build_failed(self):
         with TemporaryDirectory() as src:

@@ -425,7 +425,8 @@ def project_metadata(engine, image, directory):
     if not _is_str_list(unreadable):
         raise ContainerError(f'{what} returned an invalid unreadable')
     if unreadable:
-        shown = ', '.join(unreadable[:MAX_UNREADABLE_SHOWN])
+        # repr, so a name can't put a line break or escape code in the log
+        shown = ', '.join(repr(p) for p in unreadable[:MAX_UNREADABLE_SHOWN])
         more = len(unreadable) - MAX_UNREADABLE_SHOWN
         if more > 0:
             shown = f'{shown}, and {more} more'
