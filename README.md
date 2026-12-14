@@ -201,7 +201,12 @@ proviso --build-sdists
 Caveats:
 
 - Building executes the package's build code, so only use `--build-sdists` for
-  packages you trust. A warning names each package that's built.
+  packages you trust. A warning names each package that's built. The build and
+  the install of its build requirements run with your user's access and
+  environment, except that proviso withholds `PROVISO_INDEX_URL` and
+  `PROVISO_EXTRA_INDEX_URL`. That doesn't hide credentials from code that's
+  determined to find them, because it can still read proviso's environment and
+  command line, for example through `/proc` on Linux.
 - The build runs under the Python running proviso, not the target Python, and
   the result is reused for every target Python version. A package whose
   dependencies vary by Python version may be resolved incorrectly (see
