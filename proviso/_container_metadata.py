@@ -64,6 +64,11 @@ MULTIPLE_USE = frozenset(
 )
 
 
+# Top-level files that define the project. Building without one of them can
+# succeed and report no dependencies, so an unreadable one is an error.
+BUILD_FILES = frozenset(('pyproject.toml', 'setup.cfg', 'setup.py'))
+
+
 def unreadable(path, directory):
     """Return whether the container's user can't read path.
 
@@ -195,10 +200,18 @@ def main(argv):
     shutil.copytree(
         argv[1], source, symlinks=True, ignore=make_ignore(argv[1], skipped)
     )
+    skipped.sort()
+    needed = [name for name in skipped if name in BUILD_FILES]
+    if needed:
+        sys.stderr.write(
+            "The container's user can't read %s, which the build needs; "
+            'make it readable by others\n' % ', '.join(needed)
+        )
+        return EXIT_BUILD_FAILED
     metadata = build(source, work)
     if metadata is None:
         return EXIT_BUILD_FAILED
-    metadata['unreadable'] = sorted(skipped)
+    metadata['unreadable'] = skipped
     json.dump(metadata, sys.stdout)
     return EXIT_OK
 
