@@ -351,7 +351,9 @@ Caveats:
   [#53](https://github.com/octodns/proviso/issues/53)). A warning names each
   package that's built this way.
 - With `--docker`, each target Python builds the sdist in its own container,
-  which doesn't inherit that environment and resolves #53. See
+  which doesn't get proviso's environment (see
+  [What the build container can access](#what-the-build-container-can-access))
+  and resolves #53. See
   [Building sdists in containers](#building-sdists-in-containers).
 
 #### Direct references
