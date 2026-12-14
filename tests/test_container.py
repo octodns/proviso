@@ -640,6 +640,36 @@ class TestProjectMetadata(TestCase):
         )
         self.assertEqual(['fast'], metadata.provides_extra)
 
+    def test_unreadable_warns(self):
+        with patch('proviso.container.log') as mock_log:
+            metadata, _ = self.build(
+                (0, metadata_output(unreadable=['.env', 'a/b.swp']), '')
+            )
+        self.assertEqual('Proj-B', metadata.name)
+        mock_log.warning.assert_called_once()
+        message = mock_log.warning.call_args.args[0]
+        self.assertIn(
+            f"2 path(s) in the project were left out of the build in {IMAGE} "
+            "because its user can't read them: .env, a/b.swp.",
+            message,
+        )
+        self.assertIn('make them readable by others', message)
+
+    def test_unreadable_warning_is_capped(self):
+        paths = [f'f{i:02}' for i in range(13)]
+        with patch('proviso.container.log') as mock_log:
+            self.build((0, metadata_output(unreadable=paths), ''))
+        message = mock_log.warning.call_args.args[0]
+        self.assertIn('13 path(s)', message)
+        self.assertIn(', '.join(paths[:10]) + ', and 3 more.', message)
+        self.assertNotIn('f10', message)
+
+    def test_readable_does_not_warn(self):
+        with patch('proviso.container.log') as mock_log:
+            self.build((0, metadata_output(), ''))
+            self.build((0, metadata_output(unreadable=[]), ''))
+        mock_log.warning.assert_not_called()
+
     def test_without_requirements_or_extras(self):
         metadata, _ = self.build(
             (0, json.dumps({'name': 'p', 'version': '1'}), '')
@@ -685,6 +715,14 @@ class TestProjectMetadata(TestCase):
             (
                 metadata_output(provides_extra=[None]),
                 f'{what} returned an invalid provides_extra',
+            ),
+            (
+                metadata_output(unreadable='.env'),
+                f'{what} returned an invalid unreadable',
+            ),
+            (
+                metadata_output(unreadable=[None]),
+                f'{what} returned an invalid unreadable',
             ),
             (
                 metadata_output(requires_dist=['six', 'pkg <<5']),
