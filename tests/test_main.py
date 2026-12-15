@@ -1,9 +1,11 @@
 from argparse import ArgumentTypeError
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from io import StringIO
 from os.path import join
 from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
+from threading import Event, current_thread
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, PropertyMock
@@ -33,6 +35,7 @@ from proviso.container import (
 )
 from proviso.environment import TargetEnvironment
 from proviso.main import (
+    _map_in_order,
     build_project_metadata,
     cache_db_setting,
     container_targets,
@@ -2102,11 +2105,119 @@ class TestParseArgs(TestCase):
         self.assertTrue(parse_args(['--build-sdists']).build_sdists)
 
 
+class TestMapInOrder(TestCase):
+    def test_results_in_input_order(self):
+        """Later items finishing first doesn't change the order."""
+        done = {item: Event() for item in range(3)}
+
+        def fn(item):
+            # Each waits for the one after it, so they finish in reverse
+            if item < 2:
+                self.assertTrue(done[item + 1].wait(timeout=10))
+            done[item].set()
+            return item * 10
+
+        self.assertEqual([0, 10, 20], _map_in_order(fn, range(3), 3))
+
+    def test_first_failure_in_input_order(self):
+        """Item 0 fails after item 1 has, its error is the one raised."""
+        failed = Event()
+
+        def fn(item):
+            if item == 0:
+                self.assertTrue(failed.wait(timeout=10))
+                raise ValueError('first')
+            failed.set()
+            raise ValueError('second')
+
+        with self.assertRaises(ValueError) as ctx:
+            _map_in_order(fn, [0, 1], 2)
+        self.assertEqual('first', str(ctx.exception))
+
+    def test_failure_cancels_pending(self):
+        called = []
+        cancelled = Event()
+
+        class Executor(ThreadPoolExecutor):
+            def shutdown(self, wait=True, *, cancel_futures=False):
+                # Cancel, then let the running call finish
+                super().shutdown(wait=False, cancel_futures=cancel_futures)
+                cancelled.set()
+                super().shutdown(wait=wait)
+
+        def fn(item):
+            called.append(item)
+            if item == 0:
+                raise ValueError(item)
+            # The worker may start the next item before the failure is seen,
+            # it holds the worker until the rest are cancelled
+            self.assertTrue(cancelled.wait(timeout=10))
+
+        with (
+            patch('proviso.main.ThreadPoolExecutor', Executor),
+            self.assertRaises(ValueError),
+        ):
+            _map_in_order(fn, [0, 1, 2], 1)
+        self.assertIn(called, ([0], [0, 1]))
+
+    def test_one_worker(self):
+        threads = set()
+
+        def fn(item):
+            threads.add(current_thread())
+            return -item
+
+        self.assertEqual([-1, -2, -3], _map_in_order(fn, [1, 2, 3], 1))
+        self.assertEqual(1, len(threads))
+        self.assertNotIn(current_thread(), threads)
+
+    def test_worker_keyboard_interrupt(self):
+        interrupt = MagicMock()
+
+        def fn(item):
+            raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            _map_in_order(fn, [1], 1, interrupt)
+        interrupt.assert_called_once_with()
+
+    def test_waiting_keyboard_interrupt(self):
+        """Interrupted while waiting, the running work is stopped."""
+        release = Event()
+        interrupt = MagicMock(side_effect=release.set)
+
+        def fn(item):
+            self.assertTrue(release.wait(timeout=10))
+            return item
+
+        with (
+            patch.object(Future, 'result', side_effect=KeyboardInterrupt()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            _map_in_order(fn, [1, 2], 2, interrupt)
+        interrupt.assert_called_once_with()
+
+    def test_keyboard_interrupt_without_interrupt(self):
+        def fn(item):
+            raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            _map_in_order(fn, [1], 1)
+
+
 class TestContainerTargets(TestCase):
     def targets(
         self, python_versions, prepared=None, engine_error=None, isdir=True
     ):
+        """prepared maps each version to its target, or the error raised."""
         args = parse_args(['--docker', '--docker-command', 'podman'])
+
+        def prepare(engine, image, version, directory):
+            result = prepared[version]
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
         with (
             patch('proviso.main.isdir', return_value=isdir) as mock_isdir,
             patch(
@@ -2115,7 +2226,7 @@ class TestContainerTargets(TestCase):
                 side_effect=engine_error,
             ) as mock_find,
             patch(
-                'proviso.main.prepare_target', side_effect=prepared
+                'proviso.main.prepare_target', side_effect=prepare
             ) as mock_prepare,
             patch('proviso.main.exit', side_effect=SystemExit) as mock_exit,
             patch('proviso.main.log') as mock_log,
@@ -2143,18 +2254,41 @@ class TestContainerTargets(TestCase):
     def test_targets(self):
         a = _target('3.10', (3, 10, 1), ['a'], ['py3-none-any'])
         b = _target('3.12', (3, 12, 9), ['b'], ['py3-none-any'], name='Proj')
+        c = _target('3.11', (3, 11, 2), ['c'], ['py3-none-any'])
         result, mock_find, mock_prepare, _ = self.targets(
-            ['3.10', '3.12'], [a, b]
+            ['3.12', '3.10', '3.11'], {'3.10': a, '3.11': c, '3.12': b}
         )
-        self.assertEqual({'3.10': a, '3.12': b}, result)
+        self.assertEqual({'3.10': a, '3.11': c, '3.12': b}, result)
+        # In the order asked for, whatever order they were prepared in
+        self.assertEqual(['3.12', '3.10', '3.11'], list(result))
         mock_find.assert_called_once_with('podman')
-        self.assertEqual(
+        # Prepared in parallel, in no particular order
+        self.assertCountEqual(
             [
                 mock_call('/usr/bin/podman', DEFAULT_IMAGE, '3.10', '/proj'),
+                mock_call('/usr/bin/podman', DEFAULT_IMAGE, '3.11', '/proj'),
                 mock_call('/usr/bin/podman', DEFAULT_IMAGE, '3.12', '/proj'),
             ],
             mock_prepare.call_args_list,
         )
+
+    def test_workers(self):
+        """One per target, up to MAX_PARALLEL_TARGETS."""
+        a = _target('3.10', (3, 10, 1), [], ['py3-none-any'])
+        b = _target('3.12', (3, 12, 9), [], ['py3-none-any'])
+        for limit, expected in ((8, 2), (1, 1)):
+            with (
+                self.subTest(limit=limit),
+                patch('proviso.main.MAX_PARALLEL_TARGETS', limit),
+                patch(
+                    'proviso.main.ThreadPoolExecutor', wraps=ThreadPoolExecutor
+                ) as mock_executor,
+            ):
+                result, _, _, _ = self.targets(
+                    ['3.10', '3.12'], {'3.10': a, '3.12': b}
+                )
+                self.assertEqual({'3.10': a, '3.12': b}, result)
+                mock_executor.assert_called_once_with(max_workers=expected)
 
     def test_no_versions(self):
         result, mock_find, _, mock_log = self.targets([])
@@ -2174,7 +2308,11 @@ class TestContainerTargets(TestCase):
     def test_container_error(self):
         for kwargs in (
             {'engine_error': ContainerError('No usable container engine')},
-            {'prepared': ContainerError('No usable container engine')},
+            {
+                'prepared': {
+                    '3.12': ContainerError('No usable container engine')
+                }
+            },
         ):
             with self.subTest(kwargs=kwargs):
                 result, _, _, mock_log = self.targets(['3.12'], **kwargs)
@@ -2183,10 +2321,37 @@ class TestContainerTargets(TestCase):
                     'No usable container engine'
                 )
 
+    def test_first_error_in_order(self):
+        """Only the first failing target's error is logged, in their order."""
+        a = _target('3.10', (3, 10, 1), [], ['py3-none-any'])
+        result, _, _, mock_log = self.targets(
+            ['3.10', '3.11', '3.12'],
+            {
+                '3.10': a,
+                '3.11': ContainerError('3.11 failed'),
+                '3.12': ContainerError('3.12 failed'),
+            },
+        )
+        self.assertIsNone(result)
+        mock_log.error.assert_called_once_with('3.11 failed')
+
+    def test_keyboard_interrupt_stops_engines(self):
+        a = _target('3.10', (3, 10, 1), [], ['py3-none-any'])
+        with (
+            patch('proviso.main.stop_engines') as mock_stop,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.targets(
+                ['3.10', '3.12'], {'3.10': a, '3.12': KeyboardInterrupt()}
+            )
+        mock_stop.assert_called_once_with()
+
     def test_name_mismatch(self):
         a = _target('3.10', (3, 10, 1), [], ['py3-none-any'], name='proj')
         b = _target('3.12', (3, 12, 9), [], ['py3-none-any'], name='other')
-        result, _, _, mock_log = self.targets(['3.10', '3.12'], [a, b])
+        result, _, _, mock_log = self.targets(
+            ['3.10', '3.12'], {'3.10': a, '3.12': b}
+        )
         self.assertIsNone(result)
         mock_log.error.assert_called_once_with(
             'The project name differs between Python versions: 3.10: proj, '

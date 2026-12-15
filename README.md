@@ -207,6 +207,8 @@ containers:
 - A build of your project's metadata under that interpreter, so a `setup.py`
   that checks the Python version reports that Python's dependencies.
 
+The targets' containers are prepared in parallel, up to 8 at a time.
+
 With [`--build-sdists`](#packages-without-index-metadata), proviso also
 builds sdists in each target Python's container. See
 [Building sdists in containers](#building-sdists-in-containers).

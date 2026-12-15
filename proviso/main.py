@@ -1,6 +1,7 @@
 import re
 from argparse import ArgumentParser, ArgumentTypeError
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address, ip_network
 from itertools import combinations
@@ -21,6 +22,7 @@ from proviso.container import (
     ContainerError,
     find_engine,
     prepare_target,
+    stop_engines,
 )
 from proviso.python import Python
 from proviso.resolver import (
@@ -51,6 +53,9 @@ LOOPBACK_V4 = ip_network('127.0.0.0/8')
 URL_SCHEME = re.compile(r'[a-zA-Z][a-zA-Z0-9+.-]*://')
 # What follows the scheme up to the end of the authority
 URL_AUTHORITY_END = re.compile(r'[^/?#]*')
+
+# The most target Pythons whose containers are prepared at once
+MAX_PARALLEL_TARGETS = 8
 
 INSECURE_INDEX_URL = 'it must use https, or http only for localhost'
 INVALID_INDEX_URL = "it isn't a valid URL, check its host and port"
@@ -625,6 +630,26 @@ def parse_and_validate_args(metadata, args, session=None):
     }
 
 
+def _map_in_order(fn, items, workers, interrupt=None):
+    """Call fn with each of items in a pool of workers threads.
+
+    Returns the results in items' order. The first failure, in items' order,
+    is raised once the running calls finish, and calls not started yet are
+    cancelled. On a KeyboardInterrupt, in this thread or a worker, interrupt
+    is called, when given, before it's re-raised.
+    """
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = [executor.submit(fn, item) for item in items]
+        return [future.result() for future in futures]
+    except KeyboardInterrupt:
+        if interrupt is not None:
+            interrupt()
+        raise
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
 def container_targets(args, directory, python_versions):
     """Run each target Python's containers, see proviso.container.
 
@@ -654,12 +679,16 @@ def container_targets(args, directory, python_versions):
     try:
         engine = find_engine(args.docker_command)
         log.info(f'Container engine: {engine}')
-        targets = {
-            version: prepare_target(
+        # Prepared in parallel, a Ctrl-C stops the running containers
+        prepared = _map_in_order(
+            lambda version: prepare_target(
                 engine, args.docker_image, version, directory
-            )
-            for version in python_versions
-        }
+            ),
+            python_versions,
+            min(len(python_versions), MAX_PARALLEL_TARGETS),
+            stop_engines,
+        )
+        targets = dict(zip(python_versions, prepared))
     except ContainerError as e:
         log.error(str(e))
         exit(1)
