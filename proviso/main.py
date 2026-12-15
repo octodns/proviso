@@ -636,7 +636,9 @@ def _map_in_order(fn, items, workers, interrupt=None):
     Returns the results in items' order. The first failure, in items' order,
     is raised once the running calls finish, and calls not started yet are
     cancelled. On a KeyboardInterrupt, in this thread or a worker, interrupt
-    is called, when given, before it's re-raised.
+    is called, when given, before it's re-raised. That includes one while
+    waiting for the running calls to finish, after a failure or another
+    KeyboardInterrupt.
     """
     executor = ThreadPoolExecutor(max_workers=workers)
     try:
@@ -647,7 +649,14 @@ def _map_in_order(fn, items, workers, interrupt=None):
             interrupt()
         raise
     finally:
-        executor.shutdown(wait=True, cancel_futures=True)
+        try:
+            executor.shutdown(wait=True, cancel_futures=True)
+        except KeyboardInterrupt:
+            # Not retried, the interpreter joins the workers as it exits,
+            # once interrupt has stopped what they're running
+            if interrupt is not None:
+                interrupt()
+            raise
 
 
 def container_targets(args, directory, python_versions):

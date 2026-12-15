@@ -2160,6 +2160,55 @@ class TestMapInOrder(TestCase):
             _map_in_order(fn, [0, 1, 2], 1)
         self.assertIn(called, ([0], [0, 1]))
 
+    def test_keyboard_interrupt_while_shutting_down(self):
+        """Interrupted waiting for the running calls after a failure."""
+        release = Event()
+        interrupt = MagicMock(side_effect=release.set)
+        executors = []
+
+        class Executor(ThreadPoolExecutor):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                executors.append(self)
+
+            def shutdown(self, wait=True, *, cancel_futures=False):
+                if len(executors) == 1:
+                    executors.append(None)
+                    # Ctrl-C while waiting for item 1, still blocked
+                    super().shutdown(wait=False, cancel_futures=cancel_futures)
+                    raise KeyboardInterrupt()
+                super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+        def fn(item):
+            if item == 0:
+                raise ValueError(item)
+            # Blocks until interrupt stops it
+            self.assertTrue(release.wait(timeout=10))
+
+        try:
+            with (
+                patch('proviso.main.ThreadPoolExecutor', Executor),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                _map_in_order(fn, [0, 1], 2, interrupt)
+            interrupt.assert_called_once_with()
+            self.assertTrue(release.is_set())
+        finally:
+            release.set()
+            executors[0].shutdown(wait=True)
+
+    def test_keyboard_interrupt_while_shutting_down_no_interrupt(self):
+        class Executor(ThreadPoolExecutor):
+            def shutdown(self, wait=True, *, cancel_futures=False):
+                super().shutdown(wait=True, cancel_futures=cancel_futures)
+                raise KeyboardInterrupt()
+
+        with (
+            patch('proviso.main.ThreadPoolExecutor', Executor),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            _map_in_order(lambda item: item, [0], 1)
+
     def test_one_worker(self):
         threads = set()
 
