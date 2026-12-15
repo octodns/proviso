@@ -77,7 +77,8 @@ def preserve_umask():
     starts, would get a umask of 0.
 
     TODO: remove this, and its use in PyPIProvider._download_metadata, once
-    proviso requires an unearth release that restores the umask itself.
+    proviso requires an unearth release that restores the umask itself,
+    see https://github.com/frostming/unearth/pull/205.
 
     The umask is process-wide, so this is only correct while nothing else
     creates files concurrently. Resolution is single-threaded today; threads
