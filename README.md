@@ -58,6 +58,10 @@ because of a `python_full_version` marker or a `Requires-Python` that needs a
 later patch release. Targets must not overlap, so `3.12` can't be combined
 with `3.12.5` or `3`. Use `3.12` and `3.13`, or `3.12.4` and `3.12.5`.
 
+proviso doesn't check your project's own `Requires-Python` against the
+targets, with or without `--docker`. A target that your project doesn't
+support still gets resolved.
+
 Include specific extras (e.g., dev dependencies):
 
 ```bash
@@ -180,8 +184,146 @@ two Linux machines with different glibc versions:
   platform or an sdist, so on another platform a package can resolve to a
   different version, need `--build-sdists`, or fail to resolve.
 
-Generate the file on the platform you install on. See
+Generate the file on the platform you install on, or use
+[`--docker`](#running-target-pythons-in-containers) to resolve for the official
+`python` images' Linux and glibc instead of the host's. See
 [#39](https://github.com/octodns/proviso/issues/39).
+
+#### Running target Pythons in containers
+
+By default proviso builds your project's metadata on the host and resolves
+for the host's platform and interpreter. With `--docker`, each target Python
+runs in its own container instead:
+
+```bash
+proviso --docker --python-versions 3.12,3.13
+```
+
+For each target Python version, proviso pulls the image and runs two
+containers:
+
+- A probe that reports the interpreter's full version, its environment marker
+  values, and the wheel tags it supports. It runs without network access.
+- A build of your project's metadata under that interpreter, so a `setup.py`
+  that checks the Python version reports that Python's dependencies.
+
+With [`--build-sdists`](#packages-without-index-metadata), proviso also
+builds sdists in each target Python's container. See
+[Building sdists in containers](#building-sdists-in-containers).
+
+Resolution, package index access, credentials, and the HTTP cache stay on the
+host. Each target resolves its own dependencies with its own marker values and
+wheel tags. `--extras` accepts an extra that any target provides, and the
+project's name must be the same for every target.
+
+The output then describes the image's Linux, CPU architecture, and glibc,
+not the host's. The probe reports the platform values, such as
+`platform_release`, from the container, which shares the host's kernel.
+
+##### Container engine
+
+`--docker` needs docker or podman. proviso uses the first of `docker` and
+`podman` that is on your `PATH` and answers `docker version` or
+`podman version`. Docker can be installed while its daemon is out of reach,
+and then proviso uses podman. To choose the engine, give its executable:
+
+```bash
+proviso --docker --docker-command podman
+```
+
+##### Images
+
+The default image is `docker.io/library/python:{version}-slim`. proviso
+replaces `{version}` with each target version as you give it, such as `3.12`
+or `3.12.4`. If the default image for an `X.Y` target can neither be pulled
+nor found locally, proviso tries `X.Y-rc-slim`, for a Python that's only
+released as a pre-release so far. Use another image with `--docker-image`,
+which must contain `{version}`:
+
+```bash
+proviso --docker --docker-image registry.example.com/python:{version}-slim
+```
+
+The image must run `python` with pip. The default `-slim` images don't include
+git, so a project that takes its version from its repository, such as with
+setuptools-scm, needs a `--docker-image` that includes git.
+
+proviso pulls each image before it runs it. If the pull fails but the image is
+already present locally, proviso logs a warning and uses the local image. For
+an `X.Y` target with the default image, the order is: pull `X.Y-slim`, use a
+local `X.Y-slim`, pull `X.Y-rc-slim`, then use a local `X.Y-rc-slim`. proviso
+checks that the image's interpreter belongs to the target version. A target
+that's a whole major series, such as `3`, isn't accepted with `--docker`.
+
+##### What the build container can access
+
+- Your project directory, mounted read-only. It must be readable by an
+  unprivileged user, since the container runs as user and group 65534.
+  proviso copies the project tree into memory inside the container and builds
+  from the copy. Caches and virtualenvs, such as `.tox` and directories with a
+  `pyvenv.cfg`, aren't copied. Files and directories that user can't read,
+  such as a mode 0600 editor swap file or `.env`, are left out of the copy too,
+  and proviso logs a warning naming them. An unreadable top-level
+  `pyproject.toml`, `setup.cfg`, or `setup.py` is an error instead. If the
+  build reads one of the files left out, it can fail, or succeed with
+  dependencies missing from the output, so make such a file readable by
+  others.
+- The network, since pip downloads the project's build requirements. The
+  container gets no index URLs, credentials, proxy variables, or other values
+  from the host's environment, so the build requirements must be available
+  from PyPI without a proxy. A private index or a proxy for build
+  requirements isn't supported with `--docker` yet. With podman, proviso
+  passes `--http-proxy=false` so podman doesn't copy the host's proxy
+  variables into the containers. The Docker CLI adds the proxies configured
+  under `proxies` in its `~/.docker/config.json` to every container it starts,
+  credentials included. proviso doesn't turn that off.
+- A writable, in-memory `/tmp` that allows running programs, so build
+  requirements such as Cython or ninja work.
+
+On SELinux, proviso disables label separation for the build container rather
+than relabel your project directory.
+
+Containers reduce what your project's build code can do to the host, but they
+don't remove it: the containers share the host's kernel, and the build
+container has network access.
+
+##### Building sdists in containers
+
+With `--docker --build-sdists`, when proviso has to run an sdist's build
+backend to learn its dependencies, it runs it in the container of the target
+Python it's resolving for:
+
+```bash
+proviso --docker --build-sdists --python-versions 3.12,3.13
+```
+
+proviso downloads and unpacks the sdist on the host, then builds it in the
+same kind of container as your project's metadata, with the same
+restrictions:
+
+- The unpacked sdist is mounted read-only. proviso lets other users read the
+  unpacked files, inside its private temporary directory only, so the
+  container's user can read them.
+- The build gets the default network, so pip can download the build
+  requirements from PyPI. It gets no index URLs, credentials, proxy
+  variables, or other values from the host's environment, see
+  [What the build container can access](#what-the-build-container-can-access).
+- The package's build code runs under the target Python, not the host's, and
+  doesn't run on the host.
+
+Each target Python builds the sdist for itself, and its result is used for
+that target only. A package whose dependencies vary by Python version
+resolves correctly for each target. Metadata that proviso reads from a file
+without building it, such as a wheel's `METADATA`, is still shared by every
+target.
+
+##### Generating requirements for a Python the host doesn't have
+
+With `--docker`, the host doesn't need an interpreter for any target. For
+example, you can regenerate requirements for a new Python release before you
+install it. Install proviso outside the project's virtualenv, such as with
+`pipx install proviso` or `uv tool install proviso`, since you can't create
+that virtualenv for a Python the host doesn't have.
 
 #### Packages without index metadata
 
@@ -201,16 +343,24 @@ proviso --build-sdists
 Caveats:
 
 - Building executes the package's build code, so only use `--build-sdists` for
-  packages you trust. A warning names each package that's built. The build and
-  the install of its build requirements run with your user's access and
-  environment, except that proviso withholds `PROVISO_INDEX_URL` and
-  `PROVISO_EXTRA_INDEX_URL`. That doesn't hide credentials from code that's
-  determined to find them, because it can still read proviso's environment and
-  command line, for example through `/proc` on Linux.
-- The build runs under the Python running proviso, not the target Python, and
-  the result is reused for every target Python version. A package whose
-  dependencies vary by Python version may be resolved incorrectly (see
-  [#53](https://github.com/octodns/proviso/issues/53)).
+  packages you trust.
+- Without `--docker`, the build and the install of its build requirements run
+  on the host with your user's access and environment, except that proviso
+  withholds `PROVISO_INDEX_URL` and `PROVISO_EXTRA_INDEX_URL`. That doesn't
+  hide credentials from code that's determined to find them, because it can
+  still read proviso's environment and command line, for example through
+  `/proc` on Linux.
+- Without `--docker`, the build also runs under the Python running proviso,
+  not the target Python, and the result is reused for every target Python
+  version. A package whose dependencies vary by Python version may be
+  resolved incorrectly (see
+  [#53](https://github.com/octodns/proviso/issues/53)). A warning names each
+  package that's built this way.
+- With `--docker`, each target Python builds the sdist in its own container,
+  which doesn't get proviso's environment (see
+  [What the build container can access](#what-the-build-container-can-access))
+  and resolves #53. See
+  [Building sdists in containers](#building-sdists-in-containers).
 
 #### Direct references
 
@@ -263,7 +413,8 @@ that can't be used is an error.
 usage: proviso [-h] [--directory DIRECTORY] [--extras EXTRAS] [--python-versions PYTHON_VERSIONS] [--filename FILENAME]
                [--level {DEBUG,ERROR,INFO,WARNING,debug,error,info,warning}] [--header HEADER] [--cache-db CACHE_DB |
                --no-cache] [--index-url INDEX_URL] [--extra-index-url EXTRA_INDEX_URL] [--keyring]
-               [--cooldown-days COOLDOWN_DAYS] [--pre] [--build-sdists]
+               [--cooldown-days COOLDOWN_DAYS] [--pre] [--build-sdists] [--docker] [--docker-command DOCKER_COMMAND]
+               [--docker-image DOCKER_IMAGE]
 
 Extract project requirements, resolve dependencies, and manage requirements.txt
 
@@ -304,8 +455,20 @@ options:
   --pre                 Include pre-release versions for all packages. By default, pre-releases are only used for a
                         package whose specifier names one (e.g. "foo>=2.0b1").
   --build-sdists        Allow proviso to run a package's build backend to learn its dependencies when neither the index
-                        nor the sdist provides usable metadata. The build runs under the Python running proviso, not the
-                        target Python, and executes the package's build code.
+                        nor the sdist provides usable metadata. This executes the package's build code. The build runs
+                        under the Python running proviso, not the target Python, unless you also pass --docker, which runs
+                        it in each target Python's container.
+  --docker              Run each target Python in a container from an official python image, with docker or podman, to
+                        learn its marker environment and wheel tags and to build the project's metadata, and any sdists
+                        that --build-sdists allows. Resolution, index access and credentials stay on the host. See the
+                        README.
+  --docker-command DOCKER_COMMAND
+                        Container engine executable for --docker. Default: the first of docker and podman that is on the
+                        PATH and answers "version".
+  --docker-image DOCKER_IMAGE
+                        Image for each target Python with --docker, {version} is replaced by the target's version as
+                        given. Default: docker.io/library/python:{version}-slim, falling back to its -rc-slim variant for
+                        a pre-release Python.
 ```
 
 #### Features
@@ -317,6 +480,7 @@ options:
 - **Automatic Python version detection**: Uses endoflife.date API to determine currently active Python versions
 - **Extras support**: Include optional dependency groups (dev, test, etc.) from your setup.py or pyproject.toml
 - **Persistent HTTP cache**: Caches PyPI requests in the per-user cache directory between runs, following HTTP caching headers; `--no-cache` turns it off
+- **Container targets**: With `--docker`, probes each target Python and builds the project's metadata, and any sdists `--build-sdists` allows, in a container from an official `python` image, so the output doesn't depend on the host's interpreter
 - **Flexible output**: Generate requirements files with custom names and locations
 
 ### Development

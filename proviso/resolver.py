@@ -3,7 +3,10 @@ from collections import defaultdict
 from copy import copy
 from logging import getLogger
 from operator import attrgetter
+from os import chmod, lstat, walk
+from os.path import join
 from pathlib import Path
+from stat import S_IMODE, S_IROTH, S_ISDIR, S_ISREG, S_IXOTH
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit, urlunsplit
 
@@ -25,7 +28,12 @@ from .builder import (
     sdist_pkg_info_metadata,
     wheel_metadata,
 )
-from .series import IndexCache, PythonSeries, SeriesPackageFinder
+from .series import (
+    IndexCache,
+    PythonSeries,
+    SeriesPackageFinder,
+    TagsTargetPython,
+)
 from .utils import CachingClient, redact_urls
 
 log = getLogger('proviso.resolver')
@@ -101,7 +109,7 @@ def marker_applies(marker, environment, series=None, extra=''):
     environment supplies the values that don't depend on the target Python,
     such as the platform. With a series the marker applies when it's true for
     any release in it. Without one the marker is evaluated against
-    environment as is, which is the running interpreter's.
+    environment as is.
     """
     if series is None:
         return marker.evaluate(dict(environment, extra=extra))
@@ -120,7 +128,11 @@ def is_self_reference(requirement, project_name):
 
 
 def filter_requirements(
-    requirements, python_version=None, extras=(), project_name=None
+    requirements,
+    python_version=None,
+    extras=(),
+    project_name=None,
+    environment=None,
 ):
     """Return the requirements that apply to a target Python and extras.
 
@@ -132,8 +144,13 @@ def filter_requirements(
     ``mypkg[test]``, are left out. When one applies, the extras it names are
     selected too, repeatedly until no more are added, before the rest are
     filtered.
+
+    environment is a TargetEnvironment whose markers are used in place of the
+    running interpreter's.
     """
-    environment = default_environment()
+    environment = (
+        default_environment() if environment is None else environment.markers
+    )
     series = PythonSeries(python_version) if python_version else None
 
     def applies(requirement, extras):
@@ -274,6 +291,24 @@ class UnsupportedRequirementError(Exception):
         )
 
 
+def let_others_read(root):
+    """Let other users read the directory tree at root.
+
+    Directories get o+rx and regular files o+r, other bits are kept.
+    Symlinks are neither changed nor followed, so nothing outside root is
+    touched. For an unpacked sdist in a temporary directory, which a build
+    container's user, see proviso.container, can't read under a restrictive
+    umask such as 077.
+    """
+    for directory, _, filenames in walk(root):
+        for path in (directory, *(join(directory, f) for f in filenames)):
+            mode = lstat(path).st_mode
+            if S_ISDIR(mode):
+                chmod(path, S_IMODE(mode) | S_IROTH | S_IXOTH)
+            elif S_ISREG(mode):
+                chmod(path, S_IMODE(mode) | S_IROTH)
+
+
 class PyPIProvider(AbstractProvider):
     """Provider that queries PyPI for packages and their dependencies."""
 
@@ -291,12 +326,22 @@ class PyPIProvider(AbstractProvider):
         project_requirements=(),
         index_cache=None,
         index_requires_dist_cache=None,
+        environment=None,
+        sdist_builder=None,
     ):
+        # Without a python_version, Requires-Python and wheel tags would
+        # follow the running interpreter while markers followed the target
+        if environment is not None and not python_version:
+            raise ValueError('An environment needs a python_version')
         self.session = session
         # When True, an sdist's build backend may be run to learn its
         # dependencies.  When False that raises MetadataUnavailableError
         # instead, as it executes the package's build code.
         self.build_sdists = build_sdists
+        # Builds an unpacked sdist's metadata for this target, see
+        # Resolver.resolve.  None builds it on the host with
+        # build_sdist_metadata
+        self.sdist_builder = sdist_builder
         # When True, pre-releases are candidates for every package (like pip's
         # --pre).  When False, only for packages whose specifiers name one.
         self.allow_prereleases = allow_prereleases
@@ -304,7 +349,9 @@ class PyPIProvider(AbstractProvider):
         self._requires_dist_cache = {}
         # Requires-Dist read from downloaded files, keyed by file URL.  The
         # Resolver shares this across providers (one per target Python) so a
-        # file is downloaded, and an sdist built, at most once per run.
+        # file is downloaded, and an sdist built on the host, at most once per
+        # run.  What sdist_builder builds belongs to this target alone, so
+        # it's only kept in _requires_dist_cache.
         self._file_requires_dist_cache = (
             {} if file_requires_dist_cache is None else file_requires_dist_cache
         )
@@ -343,9 +390,14 @@ class PyPIProvider(AbstractProvider):
         # finder doesn't get it as unearth would apply it to each file.
         self.exclude_newer_than = exclude_newer_than
 
-        # Markers are evaluated for the target series on top of the running
-        # interpreter's environment, which is the same for every call
-        self._environment = default_environment()
+        # Markers are evaluated for the target series on top of this
+        # environment, the running interpreter's unless one is given.  It's
+        # the same for every call
+        self._environment = (
+            default_environment()
+            if environment is None
+            else environment.markers
+        )
 
         # The target Python series, None means the running interpreter
         self.series = PythonSeries(python_version) if python_version else None
@@ -355,7 +407,12 @@ class PyPIProvider(AbstractProvider):
         # SeriesPackageFinder.
         target_python = None
         if self.series:
-            target_python = TargetPython(py_ver=self.series.release)
+            if environment is not None and environment.tags is not None:
+                target_python = TagsTargetPython(
+                    environment.tags, py_ver=self.series.release
+                )
+            else:
+                target_python = TargetPython(py_ver=self.series.release)
 
         # Create PackageFinder with the target Python version.  The Resolver
         # shares index_cache across providers so each index page is fetched
@@ -767,27 +824,34 @@ class PyPIProvider(AbstractProvider):
         return self._index_requires_dist_cache[key]
 
     def _get_file_requires_dist(self, candidate, link):
-        """Return the Requires-Dist entries read from a candidate's file."""
+        """Return the Requires-Dist entries read from a candidate's file.
+
+        They're shared with the other targets' providers, except what
+        sdist_builder built for this target.
+        """
         url = link.url_without_fragment
-        if url not in self._file_requires_dist_cache:
-            metadata = self._download_metadata(candidate, link)
-            try:
-                requires_dist = list(metadata.requires_dist or [])
-            except InvalidMetadata as e:
-                raise MetadataUnavailableError(
-                    candidate.name,
-                    candidate.version,
-                    f'invalid Requires-Dist in {link.filename}: {e}',
-                ) from e
+        if url in self._file_requires_dist_cache:
+            return self._file_requires_dist_cache[url]
+        metadata, shared = self._download_metadata(candidate, link)
+        try:
+            requires_dist = list(metadata.requires_dist or [])
+        except InvalidMetadata as e:
+            raise MetadataUnavailableError(
+                candidate.name,
+                candidate.version,
+                f'invalid Requires-Dist in {link.filename}: {e}',
+            ) from e
+        if shared:
             self._file_requires_dist_cache[url] = requires_dist
-        return self._file_requires_dist_cache[url]
+        return requires_dist
 
     def _download_metadata(self, candidate, link):
-        """Download a candidate's file and return its Metadata.
+        """Download a candidate's file and return (its Metadata, shared).
 
         Wheels carry it in .dist-info/METADATA.  Sdists carry it in PKG-INFO,
         which is used when PEP 643 says it's reliable; otherwise the sdist's
-        build backend is asked for it, if build_sdists allows that.
+        build backend is asked for it, if build_sdists allows that.  shared
+        is False when sdist_builder built it, the result is this target's.
         """
         name, version = candidate.name, candidate.version
         log.info(f'Downloading {link.filename} for {name}=={version} metadata')
@@ -818,7 +882,7 @@ class PyPIProvider(AbstractProvider):
                 ) from e
 
             if metadata is not None:
-                return metadata
+                return metadata, True
             if link.is_wheel:
                 raise MetadataUnavailableError(
                     name, version, f'no METADATA in {link.filename}'
@@ -835,19 +899,31 @@ class PyPIProvider(AbstractProvider):
 
             log.info(f'Building {name}=={version} to get its metadata')
             try:
-                metadata = build_sdist_metadata(path)
+                if self.sdist_builder is None:
+                    metadata = build_sdist_metadata(path)
+                else:
+                    # The builder may run as another user, e.g. in a
+                    # container, and the unpacked files follow the umask
+                    let_others_read(path)
+                    metadata = self.sdist_builder(path)
             except Exception as e:
                 raise MetadataUnavailableError(
                     name,
                     version,
                     f'building {link.filename} failed: {build_failure_reason(e)}',
                 ) from e
+            if self.sdist_builder is not None:
+                log.info(
+                    f'Metadata for {name}=={version} was built for this '
+                    'target Python and is used for it alone'
+                )
+                return metadata, False
             # See build_sdist_metadata and #53
             log.warning(
                 f'Metadata for {name}=={version} was built under the Python '
                 'running proviso and is reused for every target Python version'
             )
-            return metadata
+            return metadata, True
 
     def get_dependencies(self, candidate):
         """Get dependencies for a candidate.
@@ -1016,6 +1092,8 @@ class Resolver:
         extras=(),
         build_sdists=False,
         project_name=None,
+        environment=None,
+        sdist_builder=None,
     ):
         """Resolve dependencies for the given requirements.
 
@@ -1037,16 +1115,32 @@ class Resolver:
             extras: Names of the project extras that are selected. Only the
                           requirements that apply to python_version with these
                           extras are resolved.
-            build_sdists: Allow running a package's build backend, under the
-                          Python running proviso, to learn the dependencies of
-                          an sdist when neither the index nor the sdist's
-                          PKG-INFO provides them. This executes the package's
-                          build code. By default MetadataUnavailableError is
-                          raised for such a package instead.
+            build_sdists: Allow running a package's build backend to learn
+                          the dependencies of an sdist when neither the index
+                          nor the sdist's PKG-INFO provides them. This
+                          executes the package's build code. By default
+                          MetadataUnavailableError is raised for such a
+                          package instead.
             project_name: The project's name. Requirements on the project
                           itself aren't resolved; the extras they name are
                           selected when they apply. Defaults to None, which
                           treats them like any other requirement.
+            environment: Optional TargetEnvironment with the target's marker
+                          environment and, optionally, its wheel tags. They
+                          are used in place of the running interpreter's.
+                          It needs a python_version, which still supplies
+                          the Python version values. Defaults to None, which
+                          uses the running interpreter's.
+            sdist_builder: Optional callable that builds the metadata of an
+                          unpacked sdist for this target, e.g. in its
+                          container. It takes the sdist's directory, which
+                          is made readable by other users first, and
+                          returns a packaging Metadata whose requires_dist
+                          is used. Only called when build_sdists allows it.
+                          Its results aren't shared with other targets.
+                          Defaults to None, which builds under the Python
+                          running proviso, and that result is reused for
+                          every target (#53).
 
         Returns:
             Dict mapping package names to metadata dicts with 'version'
@@ -1062,6 +1156,7 @@ class Resolver:
             python_version=python_version,
             extras=extras,
             project_name=project_name,
+            environment=environment,
         )
         if not requirements:
             return {}
@@ -1087,6 +1182,8 @@ class Resolver:
             project_requirements=requirements,
             index_cache=self._index_cache,
             index_requires_dist_cache=self._index_requires_dist_cache,
+            environment=environment,
+            sdist_builder=sdist_builder,
         )
         reporter = ConflictReporter(provider)
         resolver = ResolveLibResolver(provider, reporter)
