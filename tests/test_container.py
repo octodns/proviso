@@ -923,6 +923,9 @@ class TestPrepareTarget(TestCase):
         messages = [c.args[0] for c in mock_log.info.call_args_list]
         self.assertIn(f'Python 3.12: using {ENGINE} with {IMAGE}', messages)
         self.assertIn(f'Python 3.12: {IMAGE} runs Python 3.12.4', messages)
+        self.assertIn(
+            f'Python 3.12: building the project metadata in {IMAGE}', messages
+        )
 
     def test_target_name_is_canonical(self):
         metadata = Metadata.from_raw(
@@ -930,3 +933,29 @@ class TestPrepareTarget(TestCase):
         )
         target = ContainerTarget('3.12', IMAGE, (3, 12, 4), None, metadata)
         self.assertEqual('proj-b', target.name)
+
+    def test_prepare_target_with_metadata(self):
+        """Given the project's metadata, the project isn't built."""
+        environment = object()
+        metadata = object()
+        with (
+            patch('proviso.container.pull_image', return_value=IMAGE),
+            patch(
+                'proviso.container.probe',
+                return_value=((3, 12, 4), environment),
+            ) as mock_probe,
+            patch('proviso.container.project_metadata') as mock_metadata,
+            patch('proviso.container.log') as mock_log,
+        ):
+            target = prepare_target(
+                ENGINE, DEFAULT_IMAGE, '3.12', '/p', metadata=metadata
+            )
+        mock_probe.assert_called_once_with(ENGINE, IMAGE, '3.12')
+        mock_metadata.assert_not_called()
+        self.assertIs(metadata, target.metadata)
+        self.assertIs(environment, target.environment)
+        self.assertEqual(IMAGE, target.sdist_builder.image)
+        messages = [c.args[0] for c in mock_log.info.call_args_list]
+        self.assertNotIn(
+            f'Python 3.12: building the project metadata in {IMAGE}', messages
+        )

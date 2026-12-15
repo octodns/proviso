@@ -13,9 +13,11 @@ from urllib.parse import urlsplit
 
 import httpx2
 from build import BuildBackendException
+from packaging.metadata import InvalidMetadata
+from packaging.utils import canonicalize_name
 from resolvelib import ResolutionImpossible, ResolutionTooDeep
 
-from proviso.builder import Builder
+from proviso.builder import Builder, static_project_metadata
 from proviso.container import (
     DEFAULT_IMAGE,
     ContainerError,
@@ -88,10 +90,41 @@ captured stderr:
         exit(1)
 
 
+def static_metadata(args, directory):
+    """Return the project's static metadata from pyproject.toml, or None.
+
+    None when --build-project is given or the project has to be built, see
+    static_project_metadata.
+    """
+    if args.build_project:
+        return None
+    metadata = static_project_metadata(directory)
+    if metadata is not None:
+        log.info(
+            'Using the static metadata in pyproject.toml, the project is not '
+            'built'
+        )
+    return metadata
+
+
+def project_version(metadata):
+    """Return the project's version, or None when it isn't known.
+
+    Static metadata has no version when pyproject.toml declares it dynamic.
+    """
+    try:
+        return metadata.version
+    except InvalidMetadata:
+        return None
+
+
 def format_and_print_metadata(metadata, extras, python_versions):
     """Format and print project metadata."""
+    version = project_version(metadata)
+    if version is None:
+        version = '(dynamic version)'
     log.info(
-        f'Project: {metadata.name} {metadata.version}, '
+        f'Project: {metadata.name} {version}, '
         f'extras: {", ".join(extras)}, '
         f'python_versions: {", ".join(python_versions)}'
     )
@@ -505,21 +538,26 @@ def write_requirements_to_file(
 def select_extras(args, provides_extra):
     """Return the extras to include, all of provides_extra by default.
 
-    Logs an error and exits when --extras names one that isn't provided.
+    Requested extras are matched by their canonical names, which are
+    returned. Logs an error and exits when --extras names one that isn't
+    provided.
     """
     if args.extras is None:
         return provides_extra or []
-    extras = set(e.strip() for e in args.extras.split(',') if e.strip())
+    requested = set(e.strip() for e in args.extras.split(',') if e.strip())
     # Validate that requested extras exist
     available_extras = set(provides_extra or [])
-    invalid_extras = extras - available_extras
+    available = {canonicalize_name(e) for e in available_extras}
+    invalid_extras = {
+        e for e in requested if canonicalize_name(e) not in available
+    }
     if invalid_extras:
         log.error(
             f"Invalid extras requested: {', '.join(sorted(invalid_extras))}. "
             f"Available extras: {', '.join(sorted(available_extras)) if available_extras else 'none'}"
         )
         exit(1)
-    return extras
+    return {canonicalize_name(e) for e in requested}
 
 
 def select_python_versions(args, session=None):
@@ -625,13 +663,14 @@ def parse_and_validate_args(metadata, args, session=None):
     }
 
 
-def container_targets(args, directory, python_versions):
+def container_targets(args, directory, python_versions, metadata=None):
     """Run each target Python's containers, see proviso.container.
 
     Returns a dict of ContainerTargets keyed by Python version. Logs an error
     and exits when the project directory doesn't exist, a target can't run in
     a container, a container fails, or the targets don't agree on the
-    project's name.
+    project's name. Given the project's metadata, every target uses it and
+    the project isn't built, see prepare_target.
     """
     # Checked before any engine runs, docker's -v would create it
     if not isdir(directory):
@@ -656,7 +695,7 @@ def container_targets(args, directory, python_versions):
         log.info(f'Container engine: {engine}')
         targets = {
             version: prepare_target(
-                engine, args.docker_image, version, directory
+                engine, args.docker_image, version, directory, metadata=metadata
             )
             for version in python_versions
         }
@@ -679,16 +718,22 @@ def container_targets(args, directory, python_versions):
 def resolve_and_write(args, session, index_urls):
     """Get the project's metadata, resolve it and write the requirements.
 
-    With --docker, each target Python's metadata and environment come from
-    its containers, see container_targets. Otherwise the project is built on
-    the host and resolved for the running interpreter's environment.
+    The metadata is read from pyproject.toml when it's static, see
+    static_metadata. Otherwise, with --docker, each target Python's metadata
+    comes from its containers, see container_targets, and without it the
+    project is built on the host. The environment comes from each target's
+    container with --docker, otherwise it's the running interpreter's.
     """
     if args.docker:
         # The targets come first, each has its own metadata
         python_versions = select_python_versions(args, session=session)
         settings = output_settings(args)
+        directory = abspath(settings['directory'])
         targets = container_targets(
-            args, abspath(settings['directory']), python_versions
+            args,
+            directory,
+            python_versions,
+            metadata=static_metadata(args, directory),
         )
         metadata = targets[python_versions[0]].metadata
         provides_extra = sorted(
@@ -705,9 +750,12 @@ def resolve_and_write(args, session, index_urls):
             **settings,
         }
         format_and_print_metadata(metadata, extras, python_versions)
-        if len({str(t.metadata.version) for t in targets.values()}) > 1:
+        if (
+            len({str(project_version(t.metadata)) for t in targets.values()})
+            > 1
+        ):
             shown = ', '.join(
-                f'{version}: {target.metadata.version}'
+                f'{version}: {project_version(target.metadata)}'
                 for version, target in targets.items()
             )
             log.info(f'The project version differs by Python: {shown}')
@@ -722,8 +770,9 @@ def resolve_and_write(args, session, index_urls):
             version: target.sdist_builder for version, target in targets.items()
         }
     else:
-        # Build project metadata
-        metadata = build_project_metadata(args.directory)
+        metadata = static_metadata(args, args.directory)
+        if metadata is None:
+            metadata = build_project_metadata(args.directory)
 
         # Parse and validate arguments
         parsed = parse_and_validate_args(metadata, args, session=session)
@@ -861,6 +910,12 @@ def parse_args(args=None):
         action='store_true',
         default=False,
         help="Allow proviso to run a package's build backend to learn its dependencies when neither the index nor the sdist provides usable metadata. This executes the package's build code. The build runs under the Python running proviso, not the target Python, unless you also pass --docker, which runs it in each target Python's container.",
+    )
+    parser.add_argument(
+        '--build-project',
+        action='store_true',
+        default=False,
+        help="Always build the project's metadata with its build backend, even when pyproject.toml declares its dependencies statically. For build backends that don't follow [project], e.g. setuptools before 61 or poetry-core before 2.",
     )
     parser.add_argument(
         '--docker',
