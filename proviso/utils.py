@@ -6,9 +6,10 @@ import re
 import sqlite3
 import sys
 import uuid
+from contextlib import contextmanager
 from dataclasses import replace
 from logging import Filter, getLogger
-from os import getenv
+from os import getenv, umask
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -62,6 +63,34 @@ def redact_urls(text):
         return f'{scheme}***@{host}'
 
     return URL_AUTHORITY.sub(redact, text)
+
+
+@contextmanager
+def preserve_umask():
+    """Restore the process's umask when the block exits, even if it raises.
+
+    Works around unearth resetting the umask to 0 while unpacking an archive
+    member that has an execute bit:
+    ``unearth.preparer.set_extracted_file_to_default_mode_plus_executable``
+    (unearth 0.19.0) calls ``os.umask(0)`` to read the umask and never
+    restores it, so files proviso creates afterwards, and the processes it
+    starts, would get a umask of 0.
+
+    TODO: remove this, and its use in PyPIProvider._download_metadata, once
+    proviso requires an unearth release that restores the umask itself.
+
+    The umask is process-wide, so this is only correct while nothing else
+    creates files concurrently. Resolution is single-threaded today; threads
+    added later, e.g. to prepare container targets in parallel, would race
+    with it and could create files under the umask of 0.
+    """
+    # reading the umask means setting it, so put it straight back
+    mask = umask(0)
+    umask(mask)
+    try:
+        yield
+    finally:
+        umask(mask)
 
 
 class RedactingFilter(Filter):

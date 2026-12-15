@@ -7,12 +7,12 @@ from inspect import Parameter, signature
 from io import BytesIO
 from os import chmod, stat, symlink, umask
 from pathlib import Path
-from stat import S_IMODE
+from stat import S_IFREG, S_IMODE
 from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 import httpx2
 from build import BuildBackendException
@@ -2630,6 +2630,39 @@ Requires-Dist: pytest; extra == "test"
     def test_sdist_reliable_pkg_info(self):
         path = self._sdist(self._metadata(version='2.2'))
         self.assertEqual([Requirement('six')], self._dependencies(path))
+        self.mock_build.assert_not_called()
+
+    def _executable_sdists(self):
+        """A .tar.gz and a .zip sdist, each with an executable member."""
+        pkg_info = self._metadata(version='2.2').encode()
+        members = (
+            ('foo-1.0/PKG-INFO', pkg_info, 0o644),
+            ('foo-1.0/run.sh', b'#!/bin/sh\n', 0o755),
+        )
+        tar_path = self.dir / 'foo-1.0.tar.gz'
+        with tarfile.open(tar_path, 'w:gz') as tf:
+            for name, data, mode in members:
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mode = mode
+                tf.addfile(info, BytesIO(data))
+        zip_path = self.dir / 'foo-1.0.zip'
+        with ZipFile(zip_path, 'w') as zf:
+            for name, data, mode in members:
+                info = ZipInfo(name)
+                info.external_attr = (S_IFREG | mode) << 16
+                zf.writestr(info, data)
+        return tar_path, zip_path
+
+    def test_sdist_executable_member_keeps_umask(self):
+        # unearth sets the umask to 0 when it unpacks a member with an
+        # execute bit, see preserve_umask
+        self.addCleanup(umask, umask(0o027))
+        for path in self._executable_sdists():
+            with self.subTest(path=path.name):
+                self.assertEqual([Requirement('six')], self._dependencies(path))
+                current = umask(0o027)
+                self.assertEqual(0o027, current)
         self.mock_build.assert_not_called()
 
     def test_sdist_old_pkg_info_builds(self):
