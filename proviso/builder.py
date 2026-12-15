@@ -13,7 +13,7 @@ from build.util import project_wheel_metadata
 from packaging.markers import Marker
 from packaging.metadata import Metadata, parse_email
 from packaging.requirements import InvalidRequirement, Requirement
-from packaging.utils import canonicalize_name
+from packaging.utils import InvalidName, canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 try:
@@ -74,6 +74,27 @@ def _is_str_list(value):
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
 
+def _poetry_dependencies(data):
+    """Return whether [tool.poetry] may declare dependencies.
+
+    poetry-core 2 still takes Requires-Dist from [tool.poetry.dependencies]
+    and extras from [tool.poetry.extras] when [project] declares none. Any
+    dependency other than python, any extra, or a table of the wrong type
+    counts.
+    """
+    tool = data.get('tool', {})
+    if not isinstance(tool, dict):
+        return True
+    poetry = tool.get('poetry', {})
+    if not isinstance(poetry, dict):
+        return True
+    dependencies = poetry.get('dependencies', {})
+    extras = poetry.get('extras', {})
+    if not isinstance(dependencies, dict) or not isinstance(extras, dict):
+        return True
+    return bool(extras) or any(k.lower() != 'python' for k in dependencies)
+
+
 def _static_project(directory):
     """Return pyproject.toml's [project] table if its dependencies are static.
 
@@ -94,6 +115,10 @@ def _static_project(directory):
     name = project.get('name')
     if not isinstance(name, str) or not name:
         return None, '[project] has no name'
+    try:
+        canonicalize_name(name, validate=True)
+    except InvalidName:
+        return None, f'[project] name {name!r} is invalid'
     dynamic = project.get('dynamic', [])
     if not _is_str_list(dynamic):
         return None, '[project] dynamic is not a list of strings'
@@ -112,6 +137,24 @@ def _static_project(directory):
             '[project] optional-dependencies is not a table of lists of '
             'strings'
         )
+
+    # hatchling formats {...} context fields into these strings and
+    # pdm-backend expands ${VAR}, either can be inside a marker's quoted value
+    if any(
+        '{' in r
+        for requirements in (
+            project.get('dependencies', []),
+            *optional.values(),
+        )
+        for r in requirements
+    ):
+        return None, (
+            '[project] has a dependency with a {, which the build backend may '
+            'replace'
+        )
+
+    if _poetry_dependencies(data):
+        return None, '[tool.poetry] declares dependencies or extras'
 
     # An older setuptools fills a missing key from setup.py or setup.cfg
     missing = [

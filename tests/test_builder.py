@@ -512,6 +512,10 @@ class TestStaticProjectMetadata(TestCase):
         ):
             with self.subTest(project=project):
                 self.assertBuilt(project, '[project] has no name')
+        self.assertBuilt(
+            '[project]\nname = "my project"\nversion = "1.0"\n',
+            "[project] name 'my project' is invalid",
+        )
 
     def test_dynamic_not_a_list_of_strings(self):
         for dynamic in ('"version"', '[1]'):
@@ -549,6 +553,57 @@ class TestStaticProjectMetadata(TestCase):
                     '[project] optional-dependencies is not a table of '
                     'lists of strings',
                 )
+
+    def test_placeholders(self):
+        """hatchling formats {...} and pdm-backend expands ${VAR}."""
+        for requirement in (
+            "pkg @ {root:uri}/pkg",
+            "six; platform_release == '{env:RELEASE}'",
+            "six; platform_release == '${RELEASE}'",
+        ):
+            quoted = requirement.replace('"', '\\"')
+            for project in (
+                f'{PROJECT}dependencies = ["{quoted}"]\n',
+                f'{PROJECT}dependencies = []\n'
+                f'optional-dependencies = {{ test = ["{quoted}"] }}\n',
+            ):
+                with self.subTest(project=project):
+                    self.assertBuilt(
+                        project,
+                        '[project] has a dependency with a {, which the '
+                        'build backend may replace',
+                    )
+
+    def test_poetry_dependencies(self):
+        """poetry-core 2 takes dependencies and extras from [tool.poetry]
+        when [project] declares none."""
+        for poetry in (
+            '[tool.poetry.dependencies]\nrequests = "^2.0"\n',
+            '[tool.poetry.dependencies]\nPython = "^3.10"\nsix = "*"\n',
+            '[tool.poetry.extras]\nfast = ["ujson"]\n',
+            '[tool]\npoetry = "x"\n',
+            '[tool.poetry]\ndependencies = ["requests"]\n',
+            '[tool.poetry]\nextras = ["fast"]\n',
+        ):
+            with self.subTest(poetry=poetry):
+                self.assertBuilt(
+                    f'{PROJECT}{poetry}',
+                    '[tool.poetry] declares dependencies or extras',
+                )
+        # tool itself of the wrong type
+        self.assertBuilt(
+            'tool = 1\n[project]\nname = "demo"\nversion = "1.0"\n',
+            '[tool.poetry] declares dependencies or extras',
+        )
+        # Only python, or empty extras, declare nothing
+        for poetry in (
+            '[tool.poetry.dependencies]\npython = "^3.10"\n',
+            '[tool.poetry.extras]\n',
+            '[tool.poetry]\nname = "demo"\n',
+            '[tool.black]\nline-length = 80\n',
+        ):
+            with self.subTest(poetry=poetry):
+                self.assertStatic(f'{PROJECT}{poetry}')
 
     def test_missing_keys_with_setup_files(self):
         """An older setuptools takes a missing key from setup.py or
@@ -673,8 +728,15 @@ Foo_Bar = ["demo-pkg[test]", "attrs>=23"]
             'win = ["pywin32; os_name == \\"nt\\" or os_name == \\"ce\\""]\n'
         )
         marker = metadata.requires_dist[0].marker
-        self.assertFalse(marker.evaluate({'os_name': 'ce', 'extra': ''}))
-        self.assertTrue(marker.evaluate({'os_name': 'ce', 'extra': 'win'}))
+        for os_name in ('nt', 'ce'):
+            with self.subTest(os_name=os_name):
+                self.assertFalse(
+                    marker.evaluate({'os_name': os_name, 'extra': ''})
+                )
+                self.assertTrue(
+                    marker.evaluate({'os_name': os_name, 'extra': 'win'})
+                )
+        self.assertFalse(marker.evaluate({'os_name': 'posix', 'extra': 'win'}))
 
     def test_minimal(self):
         """Without dependencies or extras there are none."""

@@ -915,7 +915,7 @@ def parse_args(args=None):
         '--build-project',
         action='store_true',
         default=False,
-        help="Always build the project's metadata with its build backend, even when pyproject.toml declares its dependencies statically. For build backends that don't follow [project], e.g. setuptools before 61 or poetry-core before 2.",
+        help="Always build the project's metadata with its build backend, even when pyproject.toml declares its dependencies statically. For build backends that don't follow [project], e.g. setuptools before 61. proviso already builds the project when [tool.poetry] declares dependencies or extras.",
     )
     parser.add_argument(
         '--docker',

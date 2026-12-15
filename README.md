@@ -110,9 +110,10 @@ proviso --pre
 
 When your `pyproject.toml` declares the project's dependencies statically in
 its `[project]` table, proviso reads them from there and doesn't build the
-project, so none of the project's code runs. Build backends must use those values as declared, so the output is
-the same as from a build. The version can still be dynamic, since proviso
-doesn't use it.
+project, so none of the project's code runs. Build backends must use static
+`[project]` values, so for the backends that follow the spec the output is
+the same as from a build; the cases below where a backend can change them
+are built. The version can still be dynamic, since proviso doesn't use it.
 
 proviso builds the project's metadata with its build backend instead when
 any of these is true:
@@ -122,8 +123,14 @@ any of these is true:
 - `dependencies` or `optional-dependencies` is missing and the project has a
   `setup.py` or `setup.cfg`. Some older setuptools releases fill a missing
   key from those files.
-- `pyproject.toml` isn't valid, for example a malformed requirement, an
-  invalid extra name, or a missing version. The build reports the error.
+- A dependency or optional dependency contains a `{`. hatchling replaces
+  `{...}` context fields, such as `{root:uri}`, and pdm-backend expands
+  `${VAR}` environment variables in them.
+- `[tool.poetry.dependencies]` lists anything other than `python`, or
+  `[tool.poetry.extras]` isn't empty. poetry-core 2 takes the dependencies and
+  extras from there when `[project]` doesn't declare them.
+- `pyproject.toml` isn't valid, for example an invalid project name, a
+  malformed requirement, an invalid extra name, or a missing version. The build reports the error.
 
 Run with `--level DEBUG` to see why proviso builds the project. To always
 build it, pass `--build-project`:
@@ -133,9 +140,9 @@ proviso --build-project
 ```
 
 Use `--build-project` with a build backend that doesn't follow `[project]`,
-such as setuptools before 61 or poetry-core before 2 with its dependencies in
-`[tool.poetry]`. With such a backend, proviso would read `[project]` while the
-build uses other values.
+such as setuptools before 61, or one that changes its dependencies in a way
+proviso doesn't detect. With such a backend, proviso would read `[project]`
+while the build uses other values.
 
 #### Package indexes
 
@@ -499,8 +506,8 @@ options:
                         under the Python running proviso, not the target Python, unless you also pass --docker, which runs
                         it in each target Python's container.
   --build-project       Always build the project's metadata with its build backend, even when pyproject.toml declares its
-                        dependencies statically. For build backends that don't follow [project], e.g. setuptools before 61
-                        or poetry-core before 2.
+                        dependencies statically. For build backends that don't follow [project], e.g. setuptools before
+                        61. proviso already builds the project when [tool.poetry] declares dependencies or extras.
   --docker              Run each target Python in a container from an official python image, with docker or podman, to
                         learn its marker environment and wheel tags and to build the project's metadata, and any sdists
                         that --build-sdists allows. Resolution, index access and credentials stay on the host. See the
