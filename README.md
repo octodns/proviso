@@ -110,7 +110,7 @@ proviso --pre
 
 When your `pyproject.toml` declares the project's dependencies statically in
 its `[project]` table, proviso reads them from there and doesn't build the
-project. Build backends must use those values as declared, so the output is
+project, so none of the project's code runs. Build backends must use those values as declared, so the output is
 the same as from a build. The version can still be dynamic, since proviso
 doesn't use it.
 
@@ -243,8 +243,9 @@ When proviso can read your project's
 build: each image is only pulled and probed, and every target uses the same
 metadata. Nothing from your project directory is copied into a container, so
 the warning and error about files the container's user can't read don't
-apply, and none of your project's code runs. Pass `--build-project` to build
-it in each container anyway.
+apply, and none of your project's code runs. Because no target reports its
+own version, proviso doesn't log when the project's version differs by
+Python. Pass `--build-project` to build it in each container anyway.
 
 With [`--build-sdists`](#packages-without-index-metadata), proviso also
 builds sdists in each target Python's container. See
