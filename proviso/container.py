@@ -47,6 +47,9 @@ PREFLIGHT_TIMEOUT = 60
 # it interrupted to exit before it kills them. An engine client stops its
 # container when it gets SIGINT, a killed one leaves the container running
 INTERRUPT_GRACE = 2
+# How often, in seconds, run_engine checks whether its process was stopped
+# while it waits for the process's output, see run_engine
+POLL_INTERVAL = 0.5
 
 # Options shared by every run, the container gets no privileges
 RUN_OPTIONS = (
@@ -146,18 +149,37 @@ def run_engine(argv, timeout=None):
     environment, it may need DOCKER_HOST, XDG_RUNTIME_DIR and the like; only
     the containers are kept clean. Output is decoded leniently since it may
     come from a container.
+
+    The output is read in POLL_INTERVAL chunks. Once stop_engines has stopped
+    the process, its output isn't waited for: something it started, such as
+    the engine client under a wrapper script, may still hold the pipes.
     """
     process = _start(argv)
+    deadline = None if timeout is None else monotonic() + timeout
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except TimeoutExpired:
-        _signal(process, SIGKILL)
-        process.wait()
-        raise ContainerError(
-            f'{argv[0]} {argv[1]} didn\'t finish within {timeout} seconds'
-        ) from None
+        while True:
+            wait = POLL_INTERVAL
+            if deadline is not None:
+                wait = min(wait, max(deadline - monotonic(), 0))
+            try:
+                stdout, stderr = process.communicate(timeout=wait)
+                break
+            except TimeoutExpired:
+                pass
+            if _processes.stopping and process.poll() is not None:
+                raise ContainerError('Interrupted')
+            if deadline is not None and monotonic() >= deadline:
+                _signal(process, SIGKILL)
+                process.wait()
+                raise ContainerError(
+                    f'{argv[0]} {argv[1]} didn\'t finish within {timeout} '
+                    'seconds'
+                )
     except KeyboardInterrupt:
         stop_engines()
+        raise
+    except ContainerError:
+        # The process has exited or been killed, see above
         raise
     except BaseException:
         _signal(process, SIGKILL)

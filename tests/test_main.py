@@ -2505,7 +2505,8 @@ class TestResolveAndWrite(TestCase):
         )
         result.build.assert_not_called()
         result.find.assert_called_once_with(None)
-        self.assertEqual(
+        # Prepared in parallel, in no particular order
+        self.assertCountEqual(
             [
                 mock_call(
                     '/usr/bin/podman', DEFAULT_IMAGE, '3.9', result.directory

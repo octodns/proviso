@@ -652,8 +652,9 @@ def _map_in_order(fn, items, workers, interrupt=None):
         try:
             executor.shutdown(wait=True, cancel_futures=True)
         except KeyboardInterrupt:
-            # Not retried, the interpreter joins the workers as it exits,
-            # once interrupt has stopped what they're running
+            # Not retried, the interpreter joins the workers as it exits.
+            # Once interrupt has stopped their engine processes they return
+            # within run_engine's POLL_INTERVAL
             if interrupt is not None:
                 interrupt()
             raise
