@@ -622,15 +622,20 @@ class ContainerTarget:
         return canonicalize_name(self.metadata.name)
 
 
-def prepare_target(engine, template, version, directory):
-    """Pull, probe and build the project metadata for one target Python."""
+def prepare_target(engine, template, version, directory, metadata=None):
+    """Pull, probe and build the project metadata for one target Python.
+
+    Given the project's metadata, e.g. read statically from pyproject.toml,
+    the target uses it and the project isn't built.
+    """
     image = pull_image(engine, template, version)
     log.info(f'Python {version}: using {engine} with {image}')
     release, environment = probe(engine, image, version)
     full_version = '.'.join(map(str, release))
     log.info(f'Python {version}: {image} runs Python {full_version}')
-    log.info(f'Python {version}: building the project metadata in {image}')
-    metadata = project_metadata(engine, image, directory)
+    if metadata is None:
+        log.info(f'Python {version}: building the project metadata in {image}')
+        metadata = project_metadata(engine, image, directory)
     return ContainerTarget(
         version,
         image,

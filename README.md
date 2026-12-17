@@ -106,6 +106,44 @@ Pre-releases are skipped unless a requirement's specifier names one, such as
 proviso --pre
 ```
 
+#### Project metadata
+
+When your `pyproject.toml` declares the project's dependencies statically in
+its `[project]` table, proviso reads them from there and doesn't build the
+project, so none of the project's code runs. Build backends must use static
+`[project]` values, so for the backends that follow the spec the output is
+the same as from a build; the cases below where a backend can change them
+are built. The version can still be dynamic, since proviso doesn't use it.
+
+proviso builds the project's metadata with its build backend instead when
+any of these is true:
+
+- There's no `pyproject.toml`, or it has no `[project]` table.
+- `name`, `dependencies`, or `optional-dependencies` is listed in `dynamic`.
+- `dependencies` or `optional-dependencies` is missing and the project has a
+  `setup.py` or `setup.cfg`. Some older setuptools releases fill a missing
+  key from those files.
+- A dependency or optional dependency contains a `{`. hatchling replaces
+  `{...}` context fields, such as `{root:uri}`, and pdm-backend expands
+  `${VAR}` environment variables in them.
+- `[tool.poetry.dependencies]` lists anything other than `python`, or
+  `[tool.poetry.extras]` isn't empty. poetry-core 2 takes the dependencies and
+  extras from there when `[project]` doesn't declare them.
+- `pyproject.toml` isn't valid, for example an invalid project name, a
+  malformed requirement, an invalid extra name, or a missing version. The build reports the error.
+
+Run with `--level DEBUG` to see why proviso builds the project. To always
+build it, pass `--build-project`:
+
+```bash
+proviso --build-project
+```
+
+Use `--build-project` with a build backend that doesn't follow `[project]`,
+such as setuptools before 61, or one that changes its dependencies in a way
+proviso doesn't detect. With such a backend, proviso would read `[project]`
+while the build uses other values.
+
 #### Package indexes
 
 proviso resolves against PyPI by default. To use another package index, such
@@ -191,9 +229,9 @@ Generate the file on the platform you install on, or use
 
 #### Running target Pythons in containers
 
-By default proviso builds your project's metadata on the host and resolves
-for the host's platform and interpreter. With `--docker`, each target Python
-runs in its own container instead:
+By default proviso gets your project's metadata on the host and resolves for
+the host's platform and interpreter. With `--docker`, each target Python runs
+in its own container instead:
 
 ```bash
 proviso --docker --python-versions 3.12,3.13
@@ -206,6 +244,15 @@ containers:
   values, and the wheel tags it supports. It runs without network access.
 - A build of your project's metadata under that interpreter, so a `setup.py`
   that checks the Python version reports that Python's dependencies.
+
+When proviso can read your project's
+[metadata statically](#project-metadata) from `pyproject.toml`, it skips the
+build: each image is only pulled and probed, and every target uses the same
+metadata. Nothing from your project directory is copied into a container, so
+the warning and error about files the container's user can't read don't
+apply, and none of your project's code runs. Because no target reports its
+own version, proviso doesn't log when the project's version differs by
+Python. Pass `--build-project` to build it in each container anyway.
 
 The targets' containers are prepared in parallel, up to 8 at a time.
 
@@ -415,8 +462,8 @@ that can't be used is an error.
 usage: proviso [-h] [--directory DIRECTORY] [--extras EXTRAS] [--python-versions PYTHON_VERSIONS] [--filename FILENAME]
                [--level {DEBUG,ERROR,INFO,WARNING,debug,error,info,warning}] [--header HEADER] [--cache-db CACHE_DB |
                --no-cache] [--index-url INDEX_URL] [--extra-index-url EXTRA_INDEX_URL] [--keyring]
-               [--cooldown-days COOLDOWN_DAYS] [--pre] [--build-sdists] [--docker] [--docker-command DOCKER_COMMAND]
-               [--docker-image DOCKER_IMAGE]
+               [--cooldown-days COOLDOWN_DAYS] [--pre] [--build-sdists] [--build-project] [--docker]
+               [--docker-command DOCKER_COMMAND] [--docker-image DOCKER_IMAGE]
 
 Extract project requirements, resolve dependencies, and manage requirements.txt
 
@@ -460,6 +507,9 @@ options:
                         nor the sdist provides usable metadata. This executes the package's build code. The build runs
                         under the Python running proviso, not the target Python, unless you also pass --docker, which runs
                         it in each target Python's container.
+  --build-project       Always build the project's metadata with its build backend, even when pyproject.toml declares its
+                        dependencies statically. For build backends that don't follow [project], e.g. setuptools before
+                        61. proviso already builds the project when [tool.poetry] declares dependencies or extras.
   --docker              Run each target Python in a container from an official python image, with docker or podman, to
                         learn its marker environment and wheel tags and to build the project's metadata, and any sdists
                         that --build-sdists allows. Resolution, index access and credentials stay on the host. See the
@@ -482,6 +532,7 @@ options:
 - **Automatic Python version detection**: Uses endoflife.date API to determine currently active Python versions
 - **Extras support**: Include optional dependency groups (dev, test, etc.) from your setup.py or pyproject.toml
 - **Persistent HTTP cache**: Caches PyPI requests in the per-user cache directory between runs, following HTTP caching headers; `--no-cache` turns it off
+- **Static project metadata**: Reads dependencies declared statically in pyproject.toml's `[project]` table without building the project; `--build-project` forces the build
 - **Container targets**: With `--docker`, probes each target Python and builds the project's metadata, and any sdists `--build-sdists` allows, in a container from an official `python` image, so the output doesn't depend on the host's interpreter
 - **Flexible output**: Generate requirements files with custom names and locations
 

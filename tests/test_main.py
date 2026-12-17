@@ -1,3 +1,4 @@
+import json
 from argparse import ArgumentTypeError
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -27,10 +28,12 @@ from resolvelib import (
 from resolvelib import Resolver as ResolveLibResolver
 from resolvelib.structs import RequirementInformation
 
+from proviso import _container_metadata, _container_probe
 from proviso.container import (
     DEFAULT_IMAGE,
     ContainerError,
     ContainerTarget,
+    Engine,
     SdistBuilder,
 )
 from proviso.environment import TargetEnvironment
@@ -47,6 +50,7 @@ from proviso.main import (
     parse_and_validate_args,
     parse_args,
     resolve_and_write,
+    select_extras,
     write_requirements_to_file,
 )
 from proviso.resolver import (
@@ -114,6 +118,35 @@ class TestBuildProjectMetadata(TestCase):
                     mock_exit.assert_called_once_with(1)
 
 
+class TestSelectExtras(TestCase):
+    def select(self, extras, provides_extra):
+        args = SimpleNamespace(extras=extras)
+        with (
+            patch('proviso.main.exit', side_effect=SystemExit) as mock_exit,
+            patch('proviso.main.log') as mock_log,
+        ):
+            try:
+                return select_extras(args, provides_extra), mock_log
+            except SystemExit:
+                mock_exit.assert_called_once_with(1)
+                return None, mock_log
+
+    def test_canonical_names(self):
+        """Requested extras match by canonical name, which is returned."""
+        result, _ = self.select('Foo_Bar, test', ['foo-bar', 'test'])
+        self.assertEqual({'foo-bar', 'test'}, result)
+        # Against a non-normalized extra too
+        result, _ = self.select('foo-bar', ['Foo_Bar'])
+        self.assertEqual({'foo-bar'}, result)
+
+    def test_invalid(self):
+        result, mock_log = self.select('Foo_Bar,Nope', ['foo-bar'])
+        self.assertIsNone(result)
+        mock_log.error.assert_called_once_with(
+            'Invalid extras requested: Nope. Available extras: foo-bar'
+        )
+
+
 class TestFormatAndPrintMetadata(TestCase):
     def test_formats_and_logs_metadata(self):
         """Test that metadata is formatted and logged."""
@@ -135,6 +168,16 @@ class TestFormatAndPrintMetadata(TestCase):
             self.assertIn('1.0.0', log_msg)
             self.assertIn('dev, test', log_msg)
             self.assertIn('3.9, 3.10, 3.11', log_msg)
+
+    def test_dynamic_version(self):
+        """Static metadata has no version when it's dynamic."""
+        metadata = Metadata.from_raw({'name': 'my-package'}, validate=False)
+        with patch('proviso.main.log') as mock_log:
+            format_and_print_metadata(metadata, [], ['3.12'])
+        mock_log.info.assert_called_once_with(
+            'Project: my-package (dynamic version), extras: , '
+            'python_versions: 3.12'
+        )
 
 
 class TestFindRequirements(TestCase):
@@ -2098,6 +2141,13 @@ class TestParseArgs(TestCase):
         with self.assertRaises(ArgumentTypeError):
             image_template('a:latest')
 
+    def test_build_project(self):
+        self.assertFalse(parse_args([]).build_project)
+        self.assertTrue(parse_args(['--build-project']).build_project)
+        self.assertTrue(
+            parse_args(['--docker', '--build-project']).build_project
+        )
+
     def test_docker_build_sdists(self):
         args = parse_args(['--docker', '--build-sdists'])
         self.assertTrue(args.docker)
@@ -2256,12 +2306,17 @@ class TestMapInOrder(TestCase):
 
 class TestContainerTargets(TestCase):
     def targets(
-        self, python_versions, prepared=None, engine_error=None, isdir=True
+        self,
+        python_versions,
+        prepared=None,
+        engine_error=None,
+        isdir=True,
+        **kwargs,
     ):
         """prepared maps each version to its target, or the error raised."""
         args = parse_args(['--docker', '--docker-command', 'podman'])
 
-        def prepare(engine, image, version, directory):
+        def prepare(engine, image, version, directory, metadata=None):
             result = prepared[version]
             if isinstance(result, BaseException):
                 raise result
@@ -2281,7 +2336,9 @@ class TestContainerTargets(TestCase):
             patch('proviso.main.log') as mock_log,
         ):
             try:
-                result = container_targets(args, '/proj', python_versions)
+                result = container_targets(
+                    args, '/proj', python_versions, **kwargs
+                )
             except SystemExit:
                 mock_exit.assert_called_once_with(1)
                 result = None
@@ -2314,11 +2371,43 @@ class TestContainerTargets(TestCase):
         # Prepared in parallel, in no particular order
         self.assertCountEqual(
             [
-                mock_call('/usr/bin/podman', DEFAULT_IMAGE, '3.10', '/proj'),
-                mock_call('/usr/bin/podman', DEFAULT_IMAGE, '3.11', '/proj'),
-                mock_call('/usr/bin/podman', DEFAULT_IMAGE, '3.12', '/proj'),
+                mock_call(
+                    '/usr/bin/podman',
+                    DEFAULT_IMAGE,
+                    '3.10',
+                    '/proj',
+                    metadata=None,
+                ),
+                mock_call(
+                    '/usr/bin/podman',
+                    DEFAULT_IMAGE,
+                    '3.11',
+                    '/proj',
+                    metadata=None,
+                ),
+                mock_call(
+                    '/usr/bin/podman',
+                    DEFAULT_IMAGE,
+                    '3.12',
+                    '/proj',
+                    metadata=None,
+                ),
             ],
             mock_prepare.call_args_list,
+        )
+
+    def test_targets_with_metadata(self):
+        """Given the project's metadata, every target is prepared with it."""
+        metadata = Metadata.from_raw({'name': 'proj'}, validate=False)
+        a = _target('3.10', (3, 10, 1), [], ['py3-none-any'])
+        b = _target('3.12', (3, 12, 9), [], ['py3-none-any'])
+        result, _, mock_prepare, _ = self.targets(
+            ['3.10', '3.12'], {'3.10': a, '3.12': b}, metadata=metadata
+        )
+        self.assertEqual({'3.10': a, '3.12': b}, result)
+        self.assertEqual(
+            [metadata, metadata],
+            [c.kwargs['metadata'] for c in mock_prepare.call_args_list],
         )
 
     def test_workers(self):
@@ -2409,8 +2498,12 @@ class TestContainerTargets(TestCase):
 
 
 class TestResolveAndWrite(TestCase):
-    def run_main(self, argv, targets=None, metadata=None, resolve=None):
+    def run_main(
+        self, argv, targets=None, metadata=None, resolve=None, pyproject=None
+    ):
         """Run resolve_and_write with the containers and index mocked.
+
+        pyproject, when given, is written to the project's pyproject.toml.
 
         Returns the output and the resolve calls as (python_version,
         requirements, environment).
@@ -2424,6 +2517,9 @@ class TestResolveAndWrite(TestCase):
             return resolve(python_version, requirements)
 
         with TemporaryDirectory() as tmpdir:
+            if pyproject is not None:
+                with open(join(tmpdir, 'pyproject.toml'), 'w') as fh:
+                    fh.write(pyproject)
             output = join(tmpdir, 'requirements.txt')
             args = parse_args(
                 argv + ['--directory', tmpdir, '--filename', output]
@@ -2434,7 +2530,7 @@ class TestResolveAndWrite(TestCase):
                 ) as mock_find,
                 patch(
                     'proviso.main.prepare_target',
-                    side_effect=lambda engine, image, version, directory: targets[
+                    side_effect=lambda engine, image, version, directory, metadata: targets[
                         version
                     ],
                 ) as mock_prepare,
@@ -2509,10 +2605,18 @@ class TestResolveAndWrite(TestCase):
         self.assertCountEqual(
             [
                 mock_call(
-                    '/usr/bin/podman', DEFAULT_IMAGE, '3.9', result.directory
+                    '/usr/bin/podman',
+                    DEFAULT_IMAGE,
+                    '3.9',
+                    result.directory,
+                    metadata=None,
                 ),
                 mock_call(
-                    '/usr/bin/podman', DEFAULT_IMAGE, '3.14', result.directory
+                    '/usr/bin/podman',
+                    DEFAULT_IMAGE,
+                    '3.14',
+                    result.directory,
+                    metadata=None,
                 ),
             ],
             result.prepare.call_args_list,
@@ -2683,6 +2787,218 @@ ujson==1.3.9; python_version=='3.9'
             result.resolver.return_value.resolve.call_args.kwargs['extras'],
         )
         self.assertIn('six==1.3.12\n', result.content)
+
+    STATIC_PYPROJECT = """[project]
+name = "Proj"
+dynamic = ["version"]
+dependencies = ["six", "importlib-metadata (<5)"]
+
+[project.optional-dependencies]
+Fast_Mode = ["ujson; python_version < '3.11'"]
+"""
+
+    # What a build backend makes of STATIC_PYPROJECT
+    BUILT = {
+        'name': 'Proj',
+        'version': '1.0',
+        'requires_dist': [
+            'six',
+            'importlib-metadata<5',
+            'ujson; python_version < "3.11" and extra == "fast-mode"',
+        ],
+        'provides_extra': ['fast-mode'],
+    }
+
+    @staticmethod
+    def resolve_applicable(python_version, requirements):
+        """Resolve the requirements that apply with every extra."""
+        environment = dict(default_environment(), python_version=python_version)
+        return {
+            r.name: {'version': f'1.{python_version}'}
+            for r in requirements
+            if r.marker is None
+            or r.marker.evaluate(dict(environment, extra='fast-mode'))
+        }
+
+    def test_static_metadata(self):
+        """A static pyproject.toml is read, not built, with the same result."""
+        argv = ['--python-versions', '3.10,3.12', '--cooldown-days', '0']
+        static = self.run_main(
+            argv,
+            pyproject=self.STATIC_PYPROJECT,
+            resolve=self.resolve_applicable,
+        )
+        static.build.assert_not_called()
+        infos = [c.args[0] for c in static.log.info.call_args_list]
+        self.assertIn(
+            'Using the static metadata in pyproject.toml, the project is not '
+            'built',
+            infos,
+        )
+        self.assertIn(
+            'Project: Proj (dynamic version), extras: fast-mode, '
+            'python_versions: 3.10, 3.12',
+            infos,
+        )
+        kwargs = static.resolver.return_value.resolve.call_args.kwargs
+        self.assertEqual('Proj', kwargs['project_name'])
+        self.assertEqual(['fast-mode'], kwargs['extras'])
+
+        built = self.run_main(
+            argv + ['--build-project'],
+            pyproject=self.STATIC_PYPROJECT,
+            metadata=Metadata.from_raw(self.BUILT, validate=False),
+            resolve=self.resolve_applicable,
+        )
+        built.build.assert_called_once_with(built.directory)
+        self.assertEqual(
+            """# DO NOT EDIT THIS FILE DIRECTLY - use proviso
+x-python-version-not-supported; python_version!='3.10' and python_version!='3.12'
+importlib-metadata==1.3.10; python_version=='3.10'
+importlib-metadata==1.3.12; python_version=='3.12'
+six==1.3.10; python_version=='3.10'
+six==1.3.12; python_version=='3.12'
+ujson==1.3.10; python_version=='3.10'
+""",
+            static.content,
+        )
+        self.assertEqual(static.content, built.content)
+
+    def test_static_metadata_extras_canonical(self):
+        """--extras matches a static extra by its canonical name."""
+        result = self.run_main(
+            ['--python-versions', '3.12', '--extras', 'FAST.mode'],
+            pyproject=self.STATIC_PYPROJECT,
+            resolve=self.resolve_applicable,
+        )
+        kwargs = result.resolver.return_value.resolve.call_args.kwargs
+        self.assertEqual({'fast-mode'}, kwargs['extras'])
+
+    def test_dynamic_dependencies_built(self):
+        """When the dependencies are dynamic the project is built."""
+        metadata = Metadata.from_raw(self.BUILT, validate=False)
+        result = self.run_main(
+            ['--python-versions', '3.12'],
+            pyproject='[project]\nname = "Proj"\nversion = "1.0"\n'
+            'dynamic = ["dependencies"]\n',
+            metadata=metadata,
+            resolve=self.resolve_applicable,
+        )
+        result.build.assert_called_once_with(result.directory)
+        infos = [c.args[0] for c in result.log.info.call_args_list]
+        self.assertNotIn(
+            'Using the static metadata in pyproject.toml, the project is not '
+            'built',
+            infos,
+        )
+        self.assertIsNotNone(result.content)
+
+    def test_docker_build_project(self):
+        """--build-project builds the project in each target's container."""
+        targets = self.docker_targets()
+        result = self.run_main(
+            ['--docker', '--build-project', '--python-versions', '3.9,3.14'],
+            pyproject=self.STATIC_PYPROJECT,
+            targets=targets,
+            resolve=self.resolve_names,
+        )
+        self.assertIsNotNone(result.content)
+        self.assertEqual(
+            [None, None],
+            [c.kwargs['metadata'] for c in result.prepare.call_args_list],
+        )
+
+    def test_docker_static_metadata(self):
+        """With static metadata each target is pulled and probed, the
+        project isn't built in it."""
+        engine = Engine('/usr/bin/podman')
+        runs = []
+
+        def fake_run_engine(argv, timeout=None):
+            runs.append(argv)
+            if argv[1] == 'pull':
+                return 0, '', ''
+            if argv[-1] == _container_probe_source:
+                version = argv[-5].split(':')[-1].split('-')[0]
+                major, minor = map(int, version.split('.'))
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            'python': [major, minor, 1],
+                            'markers': dict(
+                                default_environment(),
+                                python_version=version,
+                                python_full_version=f'{version}.1',
+                            ),
+                            'tags': ['py3-none-any'],
+                        }
+                    ),
+                    '',
+                )
+            raise AssertionError(f'unexpected engine run {argv}')
+
+        with open(_container_probe.__file__) as fh:
+            _container_probe_source = fh.read()
+
+        calls = []
+
+        def fake_resolve(requirements, python_version, **kwargs):
+            calls.append((python_version, requirements))
+            return self.resolve_applicable(python_version, requirements)
+
+        with TemporaryDirectory() as tmpdir:
+            with open(join(tmpdir, 'pyproject.toml'), 'w') as fh:
+                fh.write(self.STATIC_PYPROJECT)
+            output = join(tmpdir, 'requirements.txt')
+            args = parse_args(
+                [
+                    '--docker',
+                    '--python-versions',
+                    '3.10,3.12',
+                    '--directory',
+                    tmpdir,
+                    '--filename',
+                    output,
+                ]
+            )
+            with (
+                patch('proviso.main.find_engine', return_value=engine),
+                patch(
+                    'proviso.container.run_engine', side_effect=fake_run_engine
+                ),
+                patch('proviso.main.build_project_metadata') as mock_build,
+                patch('proviso.main.Resolver') as mock_resolver,
+                patch('proviso.main.log') as mock_log,
+                patch('proviso.main.argv', ['proviso']),
+            ):
+                mock_resolver.return_value.resolve.side_effect = fake_resolve
+                resolve_and_write(args, 'session', ['https://idx/simple/'])
+            with open(output) as fh:
+                content = fh.read()
+
+        mock_build.assert_not_called()
+        # Pulled and probed, nothing else, the metadata script never runs
+        with open(_container_metadata.__file__) as fh:
+            metadata_source = fh.read()
+        self.assertFalse(any(metadata_source in argv for argv in runs))
+        # Targets are prepared in parallel, so only the counts are fixed
+        self.assertEqual(
+            ['pull', 'pull', 'run', 'run'], sorted(argv[1] for argv in runs)
+        )
+        # Every target resolves the same static requirements
+        self.assertEqual(['3.10', '3.12'], [c[0] for c in calls])
+        self.assertEqual(calls[0][1], calls[1][1])
+        infos = [c.args[0] for c in mock_log.info.call_args_list]
+        self.assertIn(
+            'Using the static metadata in pyproject.toml, the project is not '
+            'built',
+            infos,
+        )
+        self.assertFalse(
+            any(i.startswith('The project version differs') for i in infos)
+        )
+        self.assertIn('ujson==1.3.10; python_version==\'3.10\'\n', content)
 
 
 class TestFindRequirementsPerTarget(TestCase):
