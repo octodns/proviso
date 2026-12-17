@@ -254,6 +254,8 @@ apply, and none of your project's code runs. Because no target reports its
 own version, proviso doesn't log when the project's version differs by
 Python. Pass `--build-project` to build it in each container anyway.
 
+The targets' containers are prepared in parallel, up to 8 at a time.
+
 With [`--build-sdists`](#packages-without-index-metadata), proviso also
 builds sdists in each target Python's container. See
 [Building sdists in containers](#building-sdists-in-containers).

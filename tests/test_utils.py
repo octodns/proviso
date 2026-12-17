@@ -1,7 +1,7 @@
 import logging
 import sqlite3
 from email.utils import formatdate
-from os import chdir, getcwd
+from os import chdir, getcwd, umask
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -20,6 +20,7 @@ from proviso.utils import (
     _open_cache_db,
     _resolve_cache_db_path,
     default_cache_db_path,
+    preserve_umask,
     redact_urls,
 )
 
@@ -507,6 +508,24 @@ class TestRedactUrls(TestCase):
             ),
         ):
             self.assertEqual(expected, redact_urls(text))
+
+
+class TestPreserveUmask(TestCase):
+    def setUp(self):
+        self.addCleanup(umask, umask(0o027))
+
+    def test_restores_after_block(self):
+        with preserve_umask():
+            # the umask is unchanged inside the block
+            self.assertEqual(0o027, umask(0))
+        self.assertEqual(0o027, umask(0o027))
+
+    def test_restores_when_block_raises(self):
+        with self.assertRaises(ValueError):
+            with preserve_umask():
+                umask(0)
+                raise ValueError('boom')
+        self.assertEqual(0o027, umask(0o027))
 
 
 class TestRedactingFilter(TestCase):

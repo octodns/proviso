@@ -34,7 +34,7 @@ from .series import (
     SeriesPackageFinder,
     TagsTargetPython,
 )
-from .utils import CachingClient, redact_urls
+from .utils import CachingClient, preserve_umask, redact_urls
 
 log = getLogger('proviso.resolver')
 
@@ -859,9 +859,10 @@ class PyPIProvider(AbstractProvider):
             location = Path(tmpdir) / 'unpacked'
             location.mkdir()
             try:
-                path = self.finder.download_and_unpack(
-                    link, location, download_dir=Path(tmpdir) / 'download'
-                )
+                with preserve_umask():
+                    path = self.finder.download_and_unpack(
+                        link, location, download_dir=Path(tmpdir) / 'download'
+                    )
             except Exception as e:
                 # e.g. an httpx2 error, whose text can include the URL
                 raise MetadataUnavailableError(
