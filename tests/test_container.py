@@ -1,7 +1,14 @@
 import json
-from subprocess import CompletedProcess, TimeoutExpired
+import sys
+from os import kill
+from os.path import exists, join
+from signal import SIGINT, SIGKILL
+from subprocess import PIPE, Popen, TimeoutExpired
+from tempfile import TemporaryDirectory
+from threading import Thread
+from time import monotonic, sleep
 from unittest import TestCase
-from unittest.mock import call, patch
+from unittest.mock import MagicMock, call, patch
 
 from packaging.markers import default_environment
 from packaging.metadata import Metadata
@@ -16,6 +23,7 @@ from proviso.container import (
     ContainerTarget,
     Engine,
     SdistBuilder,
+    _Processes,
     find_engine,
     image_name,
     metadata_argv,
@@ -26,6 +34,7 @@ from proviso.container import (
     pull_image,
     run_engine,
     sdist_metadata,
+    stop_engines,
 )
 
 PODMAN = '/usr/bin/podman'
@@ -63,35 +72,369 @@ def metadata_output(**overrides):
     return json.dumps(data)
 
 
-class TestRunEngine(TestCase):
+class FakeProcess:
+    """A Popen stand-in for run_engine and stop_engines."""
+
+    def __init__(
+        self,
+        communicate=(b'', b''),
+        returncode=0,
+        exits_on=(SIGINT,),
+        lookup_error=False,
+        wait_error=None,
+    ):
+        self._communicate = communicate
+        self.returncode = returncode
+        self.running = True
+        self.exits_on = exits_on
+        self.lookup_error = lookup_error
+        self.wait_error = wait_error
+        self.signals = []
+        self.waits = []
+        self.stdout = MagicMock()
+        self.stderr = MagicMock()
+
+    def communicate(self, timeout=None):
+        if callable(self._communicate):
+            return self._communicate(timeout)
+        if isinstance(self._communicate, BaseException):
+            raise self._communicate
+        self.running = False
+        return self._communicate
+
+    def send_signal(self, signal):
+        self.signals.append(signal)
+        if self.lookup_error:
+            raise ProcessLookupError()
+        if signal in self.exits_on or signal == SIGKILL:
+            self.running = False
+
+    def poll(self):
+        return None if self.running else self.returncode
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if self.wait_error is not None:
+            raise self.wait_error
+        if self.running:
+            raise TimeoutExpired('podman', timeout)
+        return self.returncode
+
+
+class EngineTestCase(TestCase):
+    """Gives each test its own registry of engine processes."""
+
+    def setUp(self):
+        self.processes = _Processes()
+        patcher = patch('proviso.container._processes', self.processes)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class TestRunEngine(EngineTestCase):
+    def run_engine(self, process, argv=('podman', 'version'), timeout=None):
+        with patch('proviso.container.Popen', return_value=process) as popen:
+            try:
+                return run_engine(list(argv), timeout=timeout)
+            finally:
+                popen.assert_called_once_with(
+                    list(argv), stdout=PIPE, stderr=PIPE
+                )
+                # Never left registered
+                self.assertEqual(set(), self.processes.live)
+                process.stdout.close.assert_called_once_with()
+                process.stderr.close.assert_called_once_with()
+
     def test_runs_argv_and_decodes(self):
-        result = CompletedProcess(['x'], 3, b'out \xff', b'err')
-        with patch('proviso.container.run', return_value=result) as mock_run:
-            self.assertEqual(
-                (3, 'out �', 'err'), run_engine(['podman', 'version'])
-            )
-        mock_run.assert_called_once_with(
-            ['podman', 'version'], capture_output=True, timeout=None
-        )
+        process = FakeProcess((b'out \xff', b'err'), returncode=3)
+        self.assertEqual((3, 'out \ufffd', 'err'), self.run_engine(process))
+        self.assertEqual([], process.signals)
+
+    def test_registered_while_running(self):
+        seen = []
+        process = FakeProcess()
+
+        def communicate(timeout=None):
+            seen.append(set(self.processes.live))
+            return (b'', b'')
+
+        process.communicate = communicate
+        self.run_engine(process)
+        self.assertEqual([{process}], seen)
 
     def test_timeout(self):
-        with patch(
-            'proviso.container.run',
-            side_effect=TimeoutExpired(['podman', 'version'], 60),
+        """Read in POLL_INTERVAL chunks until the overall timeout passes."""
+        clock = [100.0]
+        waits = []
+
+        def communicate(timeout):
+            waits.append(timeout)
+            clock[0] += timeout
+            raise TimeoutExpired(['podman', 'version'], timeout)
+
+        process = FakeProcess(communicate)
+        with (
+            patch('proviso.container.monotonic', lambda: clock[0]),
+            patch('proviso.container.POLL_INTERVAL', 0.5),
+            self.assertRaises(ContainerError) as ctx,
         ):
-            with self.assertRaises(ContainerError) as ctx:
-                run_engine(['podman', 'version'], timeout=60)
+            self.run_engine(process, timeout=60.25)
         self.assertEqual(
-            "podman version didn't finish within 60 seconds", str(ctx.exception)
+            "podman version didn't finish within 60.25 seconds",
+            str(ctx.exception),
         )
+        self.assertIsNone(ctx.exception.__context__)
+        # The last chunk is cut short at the deadline
+        self.assertEqual([0.5] * 120 + [0.25], waits)
+        self.assertEqual([SIGKILL], process.signals)
+        self.assertEqual([None], process.waits)
+
+    def test_finishes_within_timeout(self):
+        calls = []
+
+        def communicate(timeout):
+            calls.append(timeout)
+            if len(calls) < 3:
+                raise TimeoutExpired(['podman', 'version'], timeout)
+            process.running = False
+            return (b'out', b'')
+
+        process = FakeProcess(communicate)
+        with patch('proviso.container.POLL_INTERVAL', 0.01):
+            self.assertEqual(
+                (0, 'out', ''), self.run_engine(process, timeout=60)
+            )
+        self.assertEqual([0.01] * 3, calls)
+        self.assertEqual([], process.signals)
+
+    def test_stopped_while_reading(self):
+        """Once stopped and exited, its pipes aren't waited for."""
+        calls = []
+
+        def communicate(timeout):
+            calls.append(timeout)
+            if len(calls) == 1:
+                # Stopping, but it hasn't exited yet
+                self.processes.stopping = True
+            elif len(calls) == 2:
+                # It's exited, something it started holds the pipes
+                process.running = False
+            raise TimeoutExpired(['podman', 'run'], timeout)
+
+        process = FakeProcess(communicate, returncode=-9)
+        with (
+            patch('proviso.container.POLL_INTERVAL', 0.01),
+            self.assertRaises(ContainerError) as ctx,
+        ):
+            self.run_engine(process, argv=('podman', 'run'))
+        self.assertEqual('Interrupted', str(ctx.exception))
+        # No timeout, so it'd have waited in POLL_INTERVAL chunks forever
+        self.assertEqual([0.01, 0.01], calls)
+
+    def test_real_stopped_with_pipes_held(self):
+        """A wrapper's child holds the pipes after the wrapper is killed."""
+        with TemporaryDirectory() as tmpdir:
+            pid_file = join(tmpdir, 'pid')
+            # Ignores SIGINT, so stop_engines kills it, leaving the sleep
+            script = (
+                'trap "" INT; sleep 30 & echo $! > "$1.tmp"; '
+                'mv "$1.tmp" "$1"; wait'
+            )
+            errors = []
+
+            def run():
+                try:
+                    run_engine(['sh', '-c', script, 'sh', pid_file])
+                except ContainerError as e:
+                    errors.append(str(e))
+
+            thread = Thread(target=run)
+            with (
+                patch('proviso.container.POLL_INTERVAL', 0.05),
+                patch('proviso.container.INTERRUPT_GRACE', 0.1),
+            ):
+                thread.start()
+                deadline = monotonic() + 10
+                while not exists(pid_file) and monotonic() < deadline:
+                    sleep(0.01)
+                with open(pid_file) as fh:
+                    child = int(fh.read())
+                try:
+                    start = monotonic()
+                    stop_engines()
+                    thread.join(timeout=10)
+                    elapsed = monotonic() - start
+                finally:
+                    kill(child, SIGKILL)
+                    thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(['Interrupted'], errors)
+        self.assertLess(elapsed, 5)
+        self.assertEqual(set(), self.processes.live)
 
     def test_os_error(self):
         with patch(
-            'proviso.container.run', side_effect=PermissionError('denied')
+            'proviso.container.Popen', side_effect=PermissionError('denied')
         ):
             with self.assertRaises(ContainerError) as ctx:
                 run_engine(['/x/podman', 'version'])
         self.assertEqual('Unable to run /x/podman: denied', str(ctx.exception))
+        self.assertEqual(set(), self.processes.live)
+
+    def test_refused_once_stopping(self):
+        self.processes.stopping = True
+        with patch('proviso.container.Popen') as popen:
+            with self.assertRaises(ContainerError) as ctx:
+                run_engine(['podman', 'version'])
+        self.assertEqual('Interrupted', str(ctx.exception))
+        popen.assert_not_called()
+
+    def test_keyboard_interrupt_stops_engines(self):
+        process = FakeProcess(KeyboardInterrupt())
+        with patch('proviso.container.stop_engines') as mock_stop:
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_engine(process)
+        mock_stop.assert_called_once_with()
+
+    def test_keyboard_interrupt_really_stops(self):
+        """Without mocking stop_engines: it's interrupted, then refused."""
+        process = FakeProcess(KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_engine(process)
+        self.assertEqual([SIGINT], process.signals)
+        self.assertTrue(self.processes.stopping)
+
+    def test_other_exception_kills(self):
+        process = FakeProcess(SystemExit(2))
+        with self.assertRaises(SystemExit):
+            self.run_engine(process)
+        self.assertEqual([SIGKILL], process.signals)
+        self.assertEqual([None], process.waits)
+
+    def test_real_process(self):
+        self.assertEqual(
+            (3, 'out', 'err'),
+            run_engine(
+                [
+                    sys.executable,
+                    '-c',
+                    'import sys; print("out", end=""); '
+                    'print("err", end="", file=sys.stderr); sys.exit(3)',
+                ]
+            ),
+        )
+        self.assertEqual(set(), self.processes.live)
+
+    def test_real_timeout(self):
+        start = monotonic()
+        with self.assertRaises(ContainerError):
+            run_engine(
+                [sys.executable, '-c', 'import time; time.sleep(30)'],
+                timeout=0.2,
+            )
+        self.assertLess(monotonic() - start, 10)
+        self.assertEqual(set(), self.processes.live)
+
+
+class TestStopEngines(EngineTestCase):
+    def stop(self, *processes, grace=0.05):
+        self.processes.live.update(processes)
+        with patch('proviso.container.INTERRUPT_GRACE', grace):
+            stop_engines()
+        self.assertTrue(self.processes.stopping)
+
+    def test_nothing_running(self):
+        self.stop()
+
+    def test_interrupted_processes_exit(self):
+        a = FakeProcess()
+        b = FakeProcess()
+        self.stop(a, b)
+        # SIGINT only, no SIGKILL, they exited within the grace period
+        self.assertEqual([SIGINT], a.signals)
+        self.assertEqual([SIGINT], b.signals)
+        self.assertEqual(1, len(a.waits))
+        self.assertEqual(1, len(b.waits))
+
+    def test_stragglers_killed(self):
+        exits = FakeProcess()
+        straggler = FakeProcess(exits_on=())
+        self.stop(exits, straggler)
+        self.assertEqual([SIGINT], exits.signals)
+        self.assertEqual([SIGINT, SIGKILL], straggler.signals)
+
+    def test_grace_shared(self):
+        """The grace period is for all of them, not each."""
+        a = FakeProcess(exits_on=())
+        b = FakeProcess(exits_on=())
+        times = iter((100.0, 100.0, 102.5))
+        with patch('proviso.container.monotonic', side_effect=times):
+            self.stop(a, b, grace=2)
+        # The first waits it all, the second is already past the deadline
+        self.assertEqual([0, 2.0], sorted(a.waits + b.waits))
+        self.assertEqual([SIGINT, SIGKILL], a.signals)
+        self.assertEqual([SIGINT, SIGKILL], b.signals)
+
+    def test_process_lookup_error_ignored(self):
+        gone = FakeProcess(lookup_error=True, returncode=-2)
+        gone.running = False
+        straggler = FakeProcess(exits_on=(), lookup_error=True)
+        self.stop(gone, straggler)
+        self.assertEqual([SIGINT], gone.signals)
+        self.assertEqual([SIGINT, SIGKILL], straggler.signals)
+
+    def test_killed_when_wait_interrupted(self):
+        straggler = FakeProcess(exits_on=(), wait_error=KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            self.stop(straggler)
+        self.assertEqual([SIGINT, SIGKILL], straggler.signals)
+
+    def test_refuses_new_processes(self):
+        self.stop()
+        with self.assertRaises(ContainerError):
+            run_engine(['podman', 'version'])
+
+    def test_real_processes(self):
+        # Exits on SIGINT, the default handler raises KeyboardInterrupt
+        exits = Popen(
+            [
+                sys.executable,
+                '-c',
+                'import sys, time\n'
+                'try:\n'
+                '    print("ready", flush=True)\n'
+                '    time.sleep(30)\n'
+                'except KeyboardInterrupt:\n'
+                '    sys.exit(7)\n',
+            ],
+            stdout=PIPE,
+        )
+        # Ignores SIGINT, so it's killed
+        straggler = Popen(
+            [
+                sys.executable,
+                '-c',
+                'import signal, time\n'
+                'signal.signal(signal.SIGINT, signal.SIG_IGN)\n'
+                'print("ready", flush=True)\n'
+                'time.sleep(30)\n',
+            ],
+            stdout=PIPE,
+        )
+        try:
+            # Wait for both to be ready for the signal
+            exits.stdout.readline()
+            straggler.stdout.readline()
+            start = monotonic()
+            self.stop(exits, straggler, grace=0.5)
+            self.assertLess(monotonic() - start, 5)
+            self.assertEqual(7, exits.wait(timeout=5))
+            self.assertEqual(-SIGKILL, straggler.wait(timeout=5))
+        finally:
+            for process in (exits, straggler):
+                process.kill()
+                process.wait()
+                process.stdout.close()
 
 
 PODMAN_HELP = """Usage:

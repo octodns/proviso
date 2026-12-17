@@ -16,7 +16,10 @@ import json
 from logging import getLogger
 from os.path import abspath
 from shutil import which
-from subprocess import TimeoutExpired, run
+from signal import SIGINT, SIGKILL
+from subprocess import PIPE, Popen, TimeoutExpired
+from threading import Lock
+from time import monotonic
 
 from packaging.markers import default_environment
 from packaging.metadata import Metadata
@@ -39,6 +42,14 @@ ENGINES = ('docker', 'podman')
 # How long to wait for an engine's pre-flight `version` and `run --help`
 # answers, in seconds
 PREFLIGHT_TIMEOUT = 60
+
+# How long stop_engines waits, in seconds, in all, for the engine processes
+# it interrupted to exit before it kills them. An engine client stops its
+# container when it gets SIGINT, a killed one leaves the container running
+INTERRUPT_GRACE = 2
+# How often, in seconds, run_engine checks whether its process was stopped
+# while it waits for the process's output, see run_engine
+POLL_INTERVAL = 0.5
 
 # Options shared by every run, the container gets no privileges
 RUN_OPTIONS = (
@@ -92,27 +103,123 @@ def _module_source(module):
         return fh.read()
 
 
+class _Processes:
+    """The engine processes running now, see run_engine and stop_engines."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.live = set()
+        # Set by stop_engines, for the life of the process
+        self.stopping = False
+
+
+_processes = _Processes()
+
+
+def _start(argv):
+    """Start an engine process and add it to _processes.
+
+    Started under the lock, so stop_engines can't miss a process that's
+    starting. Raises ContainerError once the engines are stopping.
+    """
+    with _processes.lock:
+        if _processes.stopping:
+            raise ContainerError('Interrupted')
+        try:
+            process = Popen(argv, stdout=PIPE, stderr=PIPE)
+        except OSError as e:
+            raise ContainerError(f'Unable to run {argv[0]}: {e}') from None
+        _processes.live.add(process)
+    return process
+
+
+def _signal(process, signal):
+    try:
+        process.send_signal(signal)
+    except ProcessLookupError:
+        # It's already gone
+        pass
+
+
 def run_engine(argv, timeout=None):
     """Run an engine command, return (exit status, stdout, stderr).
 
-    Every engine invocation goes through here. The engine inherits the host
+    Every engine invocation goes through here, from any thread, and is
+    tracked so stop_engines can stop it. The engine inherits the host
     environment, it may need DOCKER_HOST, XDG_RUNTIME_DIR and the like; only
     the containers are kept clean. Output is decoded leniently since it may
     come from a container.
+
+    The output is read in POLL_INTERVAL chunks. Once stop_engines has stopped
+    the process, its output isn't waited for: something it started, such as
+    the engine client under a wrapper script, may still hold the pipes.
     """
+    process = _start(argv)
+    deadline = None if timeout is None else monotonic() + timeout
     try:
-        result = run(argv, capture_output=True, timeout=timeout)
-    except OSError as e:
-        raise ContainerError(f'Unable to run {argv[0]}: {e}') from None
-    except TimeoutExpired:
-        raise ContainerError(
-            f'{argv[0]} {argv[1]} didn\'t finish within {timeout} seconds'
-        ) from None
+        while True:
+            wait = POLL_INTERVAL
+            if deadline is not None:
+                wait = min(wait, max(deadline - monotonic(), 0))
+            try:
+                stdout, stderr = process.communicate(timeout=wait)
+                break
+            except TimeoutExpired:
+                pass
+            if _processes.stopping and process.poll() is not None:
+                raise ContainerError('Interrupted')
+            if deadline is not None and monotonic() >= deadline:
+                _signal(process, SIGKILL)
+                process.wait()
+                raise ContainerError(
+                    f'{argv[0]} {argv[1]} didn\'t finish within {timeout} '
+                    'seconds'
+                )
+    except KeyboardInterrupt:
+        stop_engines()
+        raise
+    except ContainerError:
+        # The process has exited or been killed, see above
+        raise
+    except BaseException:
+        _signal(process, SIGKILL)
+        process.wait()
+        raise
+    finally:
+        with _processes.lock:
+            _processes.live.discard(process)
+        process.stdout.close()
+        process.stderr.close()
     return (
-        result.returncode,
-        result.stdout.decode('utf-8', errors='replace'),
-        result.stderr.decode('utf-8', errors='replace'),
+        process.returncode,
+        stdout.decode('utf-8', errors='replace'),
+        stderr.decode('utf-8', errors='replace'),
     )
+
+
+def stop_engines():
+    """Stop every running engine process and refuse to start more.
+
+    Each gets SIGINT, which makes an engine client stop its container, then
+    up to INTERRUPT_GRACE seconds, in all, to exit. Any still running after
+    that, or when the wait is interrupted, is killed.
+    """
+    with _processes.lock:
+        _processes.stopping = True
+        processes = list(_processes.live)
+    for process in processes:
+        _signal(process, SIGINT)
+    deadline = monotonic() + INTERRUPT_GRACE
+    try:
+        for process in processes:
+            try:
+                process.wait(timeout=max(deadline - monotonic(), 0))
+            except TimeoutExpired:
+                pass
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                _signal(process, SIGKILL)
 
 
 def _with_output(message, stderr):
