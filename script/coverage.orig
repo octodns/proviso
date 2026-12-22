@@ -21,7 +21,7 @@ fi
 export PROVISO_CACHE_DB=
 
 pytest \
-  --disable-network \
+  --disable-socket \
   --cov-reset \
   --cov=$SOURCE_DIR \
   --cov-fail-under=100 \
