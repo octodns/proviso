@@ -7,4 +7,4 @@ source "${SCRIPT_PATH}/common.sh"
 
 export PROVISO_CACHE_DB=
 
-pytest --disable-network "$@"
+pytest --disable-socket "$@"
